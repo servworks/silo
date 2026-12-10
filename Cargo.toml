@@ -1,0 +1,90 @@
+[package]
+name = "silo"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Servworks S3-compatible object storage server and CLI"
+readme = "README.md"
+
+[lib]
+name = "silo"
+path = "src/lib.rs"
+
+[[bin]]
+name = "silo"
+path = "src/main.rs"
+doc = false
+
+[dependencies]
+# RustFS S3 Protocol Gateway (Rings 0 & 1 only; Ring 2 & IAM excluded)
+rustfs-gateway = { git = "https://github.com/rustfs/gateway.git", rev = "99271689c945141a48683028cd2a83f760c4edf5", default-features = false }
+rustfs-gateway-fs = { git = "https://github.com/rustfs/gateway.git", rev = "99271689c945141a48683028cd2a83f760c4edf5", default-features = false }
+rustfs-gateway-stream = { git = "https://github.com/rustfs/gateway.git", rev = "99271689c945141a48683028cd2a83f760c4edf5", default-features = false }
+rustfs-gateway-types = { git = "https://github.com/rustfs/gateway.git", rev = "99271689c945141a48683028cd2a83f760c4edf5", default-features = false }
+
+# RustFS SIMD Reed-Solomon Erasure Codec (crates.io)
+rustfs-erasure-codec = { version = "9.2", features = ["simd-accel"] }
+
+# HTTP, Async & TLS (PQ X25519MLKEM768 via aws-lc-rs)
+axum = { version = "0.8", features = ["http2", "macros"] }
+bytes = "1"
+futures-util = "0.3"
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "server-graceful"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "prefer-post-quantum"] }
+rustls-pemfile = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+tokio-util = { version = "0.7", features = ["io"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.7", features = ["trace", "limit"] }
+
+# Security, PQ Auth & Cryptography
+aes-gcm = "0.11"
+base64 = "0.22"
+fips204 = "0.4"
+hex = "0.4"
+hmac = "0.13"
+md-5 = "0.11"
+rand = "0.10"
+sha2 = "0.11"
+ssh-key = { version = "0.6", features = ["crypto", "ed25519", "ecdsa", "rsa", "alloc"] }
+subtle = "2"
+zeroize = { version = "1.9", features = ["zeroize_derive"] }
+
+# Database (SQLite + PostgreSQL)
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "sqlite", "postgres", "migrate", "macros"] }
+
+# CLI, Config, Parsing & Observability
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+clap_complete = "4.5"
+glob = "0.3"
+humantime = "2"
+humantime-serde = "1"
+ipnet = "2"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+url = { version = "2", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+
+[dev-dependencies]
+aws-config = { version = "1.8", default-features = false, features = ["rustls", "rt-tokio"] }
+aws-credential-types = "1.2"
+aws-sdk-s3 = { version = "1", default-features = false, features = ["rustls", "rt-tokio"] }
+
+[profile.release]
+lto = "thin"
+strip = true

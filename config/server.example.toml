@@ -1,0 +1,66 @@
+# Unified S3 + Control-Plane listener (or S3-only if control-listen is set)
+listen = "[::]:9000"
+
+# Optional dedicated control-plane listener for /api/v1/*, /healthz, /metrics
+# control-listen = "127.0.0.1:9001"
+
+# S3 region reported in SigV4 scope and GetBucketLocation
+region = "us-east-1"
+
+# Optional base domain for virtual-hosted-style buckets (<bucket>.s3.servworks.dev)
+# s3-domain = "s3.servworks.dev"
+
+# Allowed Host headers (empty = allow all; set in production)
+allowed-hosts = []
+
+# Optional native TLS 1.3 (rustls aws-lc-rs with hybrid PQ X25519MLKEM768)
+# [tls]
+# cert-file = "/run/credentials/silo.service/tls-cert"
+# key-file = "/run/credentials/silo.service/tls-key"
+
+[database]
+url = "sqlite:///var/lib/silo/silo.db?mode=rwc"
+
+[storage]
+# "ecstore" (production RustFS erasure coding) or "fs" (single-dir rustfs-gateway-fs)
+type = "ecstore"
+
+# For type = "ecstore": local multi-drive or multi-node pool endpoints
+volumes = [
+  "/var/lib/silo/data/disk1",
+  "/var/lib/silo/data/disk2",
+  "/var/lib/silo/data/disk3",
+  "/var/lib/silo/data/disk4",
+]
+# erasure-parity = 2
+# heal-interval = "12 hours"
+
+# For type = "fs": single directory (e.g. ZFS dataset or local dev)
+# path = "/var/lib/silo/data"
+
+# Unified post-quantum token auth (UNIFIED_INTERFACES.md §3.1)
+[auth.token]
+hs512-secret-file = "/run/credentials/silo.service/token-hs512"
+mldsa65-secret-file = "/run/credentials/silo.service/token-mldsa65"
+mldsa65-pubkey-file = "/etc/silo/token-mldsa65.pub"
+# hs256-secret-file = "/run/credentials/silo.service/token-hs256"
+issuer = "https://auth.servworks.dev/"
+audience = "silo"
+require-registered-jti = false
+
+# Unified reverse-proxy auth (UNIFIED_INTERFACES.md §3.1; requires >= 1 trust anchor)
+[auth.proxy]
+trusted-proxies = ["127.0.0.1", "::1"]
+trusted-unix-socket = false
+proxy-secret-file = "/run/credentials/silo.service/proxy-secret"
+header = "X-Forwarded-Preferred-Username"
+groups-header = "X-Forwarded-Groups"
+admin-group = "servworks_admins"
+
+# S3 data-plane credential sealing & signing policy
+[auth.s3]
+kek-file = "/run/credentials/silo.service/s3-kek"
+allow-sigv2 = false
+sts-default-ttl = "1h"
+sts-max-ttl = "12h"
+presign-max-ttl = "7d"

@@ -1,0 +1,294 @@
+use anyhow::Result;
+use serde::Serialize;
+use sqlx::Row;
+
+use crate::server::{
+    db::{DbPool, ssh_keys::StoredScope},
+    token::unix_now,
+};
+
+#[derive(Debug, Clone)]
+pub struct S3KeyRecord {
+    pub access_key_id: String,
+    pub subject: String,
+    pub name: String,
+    pub secret_ciphertext: Vec<u8>,
+    pub secret_nonce: Vec<u8>,
+    pub kek_version: i32,
+    pub scope: StoredScope,
+    pub is_ephemeral: bool,
+    pub parent_jti: Option<String>,
+    pub session_token_hash: Option<Vec<u8>>,
+    pub expires_at: Option<i64>,
+    pub revoked: bool,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct S3KeySummary {
+    pub access_key_id: String,
+    pub subject: String,
+    pub name: String,
+    pub is_ephemeral: bool,
+    pub expires_at: Option<i64>,
+    pub revoked: bool,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+}
+
+pub struct NewS3Key<'a> {
+    pub access_key_id: &'a str,
+    pub subject: &'a str,
+    pub name: &'a str,
+    pub secret_ciphertext: &'a [u8],
+    pub secret_nonce: &'a [u8],
+    pub kek_version: i32,
+    pub scope: &'a StoredScope,
+    pub is_ephemeral: bool,
+    pub parent_jti: Option<&'a str>,
+    pub session_token_hash: Option<&'a [u8]>,
+    pub expires_at: Option<i64>,
+}
+
+pub async fn insert(db: &DbPool, key: NewS3Key<'_>) -> Result<()> {
+    let now = unix_now() as i64;
+    let perms_json = serde_json::to_string(key.scope)?;
+    match db {
+        DbPool::Sqlite(pool) => {
+            sqlx::query(
+                "INSERT INTO s3_access_keys (
+                    access_key_id, subject, name, secret_ciphertext, secret_nonce,
+                    kek_version, permissions_json, is_ephemeral, parent_jti,
+                    session_token_hash, expires_at, revoked, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12)",
+            )
+            .bind(key.access_key_id)
+            .bind(key.subject)
+            .bind(key.name)
+            .bind(key.secret_ciphertext)
+            .bind(key.secret_nonce)
+            .bind(key.kek_version)
+            .bind(perms_json)
+            .bind(if key.is_ephemeral { 1i64 } else { 0i64 })
+            .bind(key.parent_jti)
+            .bind(key.session_token_hash)
+            .bind(key.expires_at)
+            .bind(now)
+            .execute(pool)
+            .await?;
+        }
+        DbPool::Postgres(pool) => {
+            sqlx::query(
+                "INSERT INTO s3_access_keys (
+                    access_key_id, subject, name, secret_ciphertext, secret_nonce,
+                    kek_version, permissions_json, is_ephemeral, parent_jti,
+                    session_token_hash, expires_at, revoked, created_at
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, FALSE, $12)",
+            )
+            .bind(key.access_key_id)
+            .bind(key.subject)
+            .bind(key.name)
+            .bind(key.secret_ciphertext)
+            .bind(key.secret_nonce)
+            .bind(key.kek_version)
+            .bind(perms_json)
+            .bind(key.is_ephemeral)
+            .bind(key.parent_jti)
+            .bind(key.session_token_hash)
+            .bind(key.expires_at)
+            .bind(now)
+            .execute(pool)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn find_by_access_key_id(
+    db: &DbPool,
+    access_key_id: &str,
+) -> Result<Option<S3KeyRecord>> {
+    match db {
+        DbPool::Sqlite(pool) => {
+            let row = sqlx::query(
+                "SELECT access_key_id, subject, name, secret_ciphertext, secret_nonce,
+                        kek_version, permissions_json, is_ephemeral, parent_jti,
+                        session_token_hash, expires_at, revoked, created_at, last_used_at
+                 FROM s3_access_keys WHERE access_key_id = ?1",
+            )
+            .bind(access_key_id)
+            .fetch_optional(pool)
+            .await?;
+            row.map(|r| parse_sqlite_record(&r)).transpose()
+        }
+        DbPool::Postgres(pool) => {
+            let row = sqlx::query(
+                "SELECT access_key_id, subject, name, secret_ciphertext, secret_nonce,
+                        kek_version, permissions_json, is_ephemeral, parent_jti,
+                        session_token_hash, expires_at, revoked, created_at, last_used_at
+                 FROM s3_access_keys WHERE access_key_id = $1",
+            )
+            .bind(access_key_id)
+            .fetch_optional(pool)
+            .await?;
+            row.map(|r| parse_pg_record(&r)).transpose()
+        }
+    }
+}
+
+pub async fn list_for_subject(db: &DbPool, subject: Option<&str>) -> Result<Vec<S3KeySummary>> {
+    match (db, subject) {
+        (DbPool::Sqlite(pool), Some(sub)) => {
+            let rows = sqlx::query(
+                "SELECT access_key_id, subject, name, is_ephemeral, expires_at, revoked, created_at, last_used_at
+                 FROM s3_access_keys WHERE subject = ?1 AND is_ephemeral = 0 ORDER BY created_at DESC",
+            )
+            .bind(sub)
+            .fetch_all(pool)
+            .await?;
+            Ok(rows.iter().map(parse_sqlite_summary).collect())
+        }
+        (DbPool::Sqlite(pool), None) => {
+            let rows = sqlx::query(
+                "SELECT access_key_id, subject, name, is_ephemeral, expires_at, revoked, created_at, last_used_at
+                 FROM s3_access_keys WHERE is_ephemeral = 0 ORDER BY created_at DESC",
+            )
+            .fetch_all(pool)
+            .await?;
+            Ok(rows.iter().map(parse_sqlite_summary).collect())
+        }
+        (DbPool::Postgres(pool), Some(sub)) => {
+            let rows = sqlx::query(
+                "SELECT access_key_id, subject, name, is_ephemeral, expires_at, revoked, created_at, last_used_at
+                 FROM s3_access_keys WHERE subject = $1 AND is_ephemeral = FALSE ORDER BY created_at DESC",
+            )
+            .bind(sub)
+            .fetch_all(pool)
+            .await?;
+            Ok(rows.iter().map(parse_pg_summary).collect())
+        }
+        (DbPool::Postgres(pool), None) => {
+            let rows = sqlx::query(
+                "SELECT access_key_id, subject, name, is_ephemeral, expires_at, revoked, created_at, last_used_at
+                 FROM s3_access_keys WHERE is_ephemeral = FALSE ORDER BY created_at DESC",
+            )
+            .fetch_all(pool)
+            .await?;
+            Ok(rows.iter().map(parse_pg_summary).collect())
+        }
+    }
+}
+
+pub async fn revoke(db: &DbPool, access_key_id: &str) -> Result<bool> {
+    let affected = match db {
+        DbPool::Sqlite(pool) => {
+            sqlx::query("UPDATE s3_access_keys SET revoked = 1 WHERE access_key_id = ?1")
+                .bind(access_key_id)
+                .execute(pool)
+                .await?
+                .rows_affected()
+        }
+        DbPool::Postgres(pool) => {
+            sqlx::query("UPDATE s3_access_keys SET revoked = TRUE WHERE access_key_id = $1")
+                .bind(access_key_id)
+                .execute(pool)
+                .await?
+                .rows_affected()
+        }
+    };
+    Ok(affected > 0)
+}
+
+pub async fn prune_expired_ephemeral(db: &DbPool) -> Result<u64> {
+    let now = unix_now() as i64;
+    let affected = match db {
+        DbPool::Sqlite(pool) => {
+            sqlx::query(
+                "DELETE FROM s3_access_keys WHERE is_ephemeral = 1 AND expires_at IS NOT NULL AND expires_at <= ?1",
+            )
+            .bind(now)
+            .execute(pool)
+            .await?
+            .rows_affected()
+        }
+        DbPool::Postgres(pool) => {
+            sqlx::query(
+                "DELETE FROM s3_access_keys WHERE is_ephemeral = TRUE AND expires_at IS NOT NULL AND expires_at <= $1",
+            )
+            .bind(now)
+            .execute(pool)
+            .await?
+            .rows_affected()
+        }
+    };
+    Ok(affected)
+}
+
+fn parse_sqlite_record(r: &sqlx::sqlite::SqliteRow) -> Result<S3KeyRecord> {
+    let perms_json: String = r.get(6);
+    let scope: StoredScope = serde_json::from_str(&perms_json)?;
+    Ok(S3KeyRecord {
+        access_key_id: r.get(0),
+        subject: r.get(1),
+        name: r.get(2),
+        secret_ciphertext: r.get(3),
+        secret_nonce: r.get(4),
+        kek_version: r.get(5),
+        scope,
+        is_ephemeral: r.get::<i64, _>(7) != 0,
+        parent_jti: r.get(8),
+        session_token_hash: r.get(9),
+        expires_at: r.get(10),
+        revoked: r.get::<i64, _>(11) != 0,
+        created_at: r.get(12),
+        last_used_at: r.get(13),
+    })
+}
+
+fn parse_pg_record(r: &sqlx::postgres::PgRow) -> Result<S3KeyRecord> {
+    let perms_json: String = r.get(6);
+    let scope: StoredScope = serde_json::from_str(&perms_json)?;
+    Ok(S3KeyRecord {
+        access_key_id: r.get(0),
+        subject: r.get(1),
+        name: r.get(2),
+        secret_ciphertext: r.get(3),
+        secret_nonce: r.get(4),
+        kek_version: r.get(5),
+        scope,
+        is_ephemeral: r.get(7),
+        parent_jti: r.get(8),
+        session_token_hash: r.get(9),
+        expires_at: r.get(10),
+        revoked: r.get(11),
+        created_at: r.get(12),
+        last_used_at: r.get(13),
+    })
+}
+
+fn parse_sqlite_summary(r: &sqlx::sqlite::SqliteRow) -> S3KeySummary {
+    S3KeySummary {
+        access_key_id: r.get(0),
+        subject: r.get(1),
+        name: r.get(2),
+        is_ephemeral: r.get::<i64, _>(3) != 0,
+        expires_at: r.get(4),
+        revoked: r.get::<i64, _>(5) != 0,
+        created_at: r.get(6),
+        last_used_at: r.get(7),
+    }
+}
+
+fn parse_pg_summary(r: &sqlx::postgres::PgRow) -> S3KeySummary {
+    S3KeySummary {
+        access_key_id: r.get(0),
+        subject: r.get(1),
+        name: r.get(2),
+        is_ephemeral: r.get(3),
+        expires_at: r.get(4),
+        revoked: r.get(5),
+        created_at: r.get(6),
+        last_used_at: r.get(7),
+    }
+}
