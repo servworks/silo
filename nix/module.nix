@@ -12,7 +12,18 @@ let
   cfg = config.services.silo;
   format = pkgs.formats.toml { };
 
-  generatedConfigFile = format.generate "server.toml" cfg.settings;
+  storageType = cfg.settings.storage.type or "fs";
+  effectiveSettings = lib.recursiveUpdate (
+    {
+      database.url = "sqlite:///var/lib/silo/silo.db?mode=rwc";
+      storage = {
+        type = "fs";
+      } // lib.optionalAttrs (storageType == "fs") {
+        path = "/var/lib/silo/data";
+      };
+    }
+  ) cfg.settings;
+  generatedConfigFile = format.generate "server.toml" effectiveSettings;
   usingGeneratedConfig = cfg.configFile == generatedConfigFile;
 
   isSafeRuntimePath =
@@ -25,7 +36,7 @@ let
 
   secretFilePaths =
     let
-      auth = cfg.settings.auth or { };
+      auth = effectiveSettings.auth or { };
       token = auth.token or { };
       proxy = auth.proxy or { };
       s3 = auth.s3 or { };
@@ -70,7 +81,7 @@ let
 
   extraStoragePaths =
     let
-      storage = cfg.settings.storage or { };
+      storage = effectiveSettings.storage or { };
       fsPathStr = if (storage.path or null) != null then toString storage.path else "";
       fsPath = lib.optionals (
         (storage.type or "") == "fs"
@@ -86,7 +97,7 @@ let
 
   extraDbPaths =
     let
-      url = cfg.settings.database.url or "";
+      url = effectiveSettings.database.url or "";
       withoutScheme =
         if lib.hasPrefix "sqlite://" url then
           lib.removePrefix "sqlite://" url
@@ -144,7 +155,7 @@ let
 
   hasLocalPostgresDB =
     let
-      url = cfg.settings.database.url or "";
+      url = effectiveSettings.database.url or "";
       isPostgres = lib.hasPrefix "postgresql://" url || lib.hasPrefix "postgres://" url;
       localStrings = [
         "localhost"
@@ -235,16 +246,6 @@ in
         message = "Secret file paths in services.silo.settings.{auth.token,auth.proxy,auth.s3,tls} must be absolute runtime paths outside the Nix store.";
       }
     ];
-
-    services.silo.settings = {
-      database.url = lib.mkDefault "sqlite:///var/lib/silo/silo.db?mode=rwc";
-      storage = {
-        type = lib.mkDefault "fs";
-        path = lib.mkIf ((cfg.settings.storage.type or "fs") == "fs") (
-          lib.mkDefault "/var/lib/silo/data"
-        );
-      };
-    };
 
     users.users = lib.mkIf (cfg.user == "silo") {
       silo = {
