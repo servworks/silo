@@ -17,7 +17,7 @@ use crate::server::{
         ssh_keys::StoredScope,
         tokens::{self, JtiStatus},
     },
-    token::{S3Permission, unix_now},
+    token::{S3Permission, SiloAccessExt, unix_now},
 };
 
 pub const SILO_JWT_INTERNAL_HEADER: &str = "x-silo-jwt";
@@ -77,6 +77,23 @@ impl HeaderTokenVerifier for SiloHeaderTokenVerifier {
     }
 }
 
+pub async fn is_key_active(db: &DbPool, record: &s3_keys::S3KeyRecord) -> anyhow::Result<bool> {
+    if record.revoked {
+        return Ok(false);
+    }
+    if let Some(exp) = record.expires_at
+        && i64::try_from(unix_now()).unwrap_or(i64::MAX) >= exp
+    {
+        return Ok(false);
+    }
+    if let Some(parent_jti) = &record.parent_jti
+        && tokens::check_jti(db, parent_jti).await? == JtiStatus::Revoked
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 pub struct SiloCredentialProvider {
     db: DbPool,
     kek: Option<Kek>,
@@ -106,6 +123,15 @@ impl CredentialProvider for SiloCredentialProvider {
             let Some(kek) = &self.kek else {
                 return Err(ProviderError::Unavailable);
             };
+            if record.kek_version != kek.version() {
+                tracing::error!(
+                    access_key_id,
+                    record_kek_version = record.kek_version,
+                    configured_kek_version = kek.version(),
+                    "S3 key KEK version mismatch"
+                );
+                return Err(ProviderError::Unavailable);
+            }
             let payload = match open_key_payload(
                 kek,
                 &record.access_key_id,
@@ -120,24 +146,13 @@ impl CredentialProvider for SiloCredentialProvider {
                 }
             };
 
-            let mut disabled = record.revoked;
-            if !disabled && let Some(parent_jti) = &record.parent_jti {
-                match tokens::check_jti(&self.db, parent_jti).await {
-                    Ok(JtiStatus::Revoked) => disabled = true,
-                    Ok(_) => {}
-                    Err(err) => {
-                        tracing::error!(error = %err, "failed to check parent_jti revocation");
-                        return Err(ProviderError::Unavailable);
-                    }
+            let active = match is_key_active(&self.db, &record).await {
+                Ok(v) => v,
+                Err(err) => {
+                    tracing::error!(error = %err, "failed to evaluate S3 key status");
+                    return Err(ProviderError::Unavailable);
                 }
-            }
-            if !disabled
-                && !record.is_ephemeral
-                && let Some(exp) = record.expires_at
-                && (unix_now() as i64) >= exp
-            {
-                disabled = true;
-            }
+            };
 
             let mut creds =
                 Credentials::new(&record.access_key_id, payload.secret_access_key.as_bytes())
@@ -156,7 +171,7 @@ impl CredentialProvider for SiloCredentialProvider {
                     .map_err(|_| ProviderError::Unavailable)?;
             }
 
-            if disabled {
+            if !active {
                 creds = creds.disable();
             }
 
@@ -189,19 +204,15 @@ impl PolicySource for SiloPolicySource {
     ) -> BoxFuture<'a, Result<PolicySnapshot, PolicyError>> {
         let access_key = identity.map(|id| id.access_key_id().to_owned());
         Box::pin(async move {
-            let all_buckets = buckets::list(&self.db)
+            let public_read_buckets: HashSet<String> = buckets::list_public_read(&self.db)
                 .await
-                .map_err(|_| PolicyError::unavailable())?;
-            let public_read_buckets: HashSet<String> = all_buckets
+                .map_err(|_| PolicyError::unavailable())?
                 .into_iter()
-                .filter(|b| b.public_read)
-                .map(|b| b.name)
                 .collect();
 
             let (principal_sub, scope) = match access_key {
                 None => (None, None),
                 Some(ref ak) if ak.starts_with(JWT_PRINCIPAL_PREFIX) => {
-                    // Scope for JWT principals is read from SiloJwtEstablished in ServerExtensions.
                     (Some(ak[JWT_PRINCIPAL_PREFIX.len()..].to_owned()), None)
                 }
                 Some(ak) => {
@@ -209,8 +220,17 @@ impl PolicySource for SiloPolicySource {
                         .await
                         .map_err(|_| PolicyError::unavailable())?;
                     match rec {
-                        Some(r) if !r.revoked => (Some(r.subject), Some(r.scope)),
-                        _ => (None, None),
+                        Some(r) => {
+                            let active = is_key_active(&self.db, &r)
+                                .await
+                                .map_err(|_| PolicyError::unavailable())?;
+                            if active {
+                                (Some(r.subject), Some(r.scope))
+                            } else {
+                                (None, None)
+                            }
+                        }
+                        None => (None, None),
                     }
                 }
             };
@@ -222,6 +242,35 @@ impl PolicySource for SiloPolicySource {
             })))
         })
     }
+}
+
+fn validate_presign_expires(raw_query: Option<&str>, max_ttl_secs: u64) -> bool {
+    let Some(raw_q) = raw_query else {
+        return false;
+    };
+    let mut found_expires = false;
+    for (k, v) in url::form_urlencoded::parse(raw_q.as_bytes()) {
+        if k.eq_ignore_ascii_case("X-Amz-Expires") {
+            if found_expires {
+                return false;
+            }
+            let Ok(secs) = v.parse::<u64>() else {
+                return false;
+            };
+            if secs == 0 || secs > max_ttl_secs {
+                return false;
+            }
+            found_expires = true;
+        }
+    }
+    found_expires
+}
+
+fn is_public_read_action(action: &str) -> bool {
+    matches!(
+        action,
+        "s3:GetObject" | "s3:GetObjectVersion" | "s3:ListBucket" | "s3:GetBucketLocation"
+    )
 }
 
 pub struct SiloAuthorizer {
@@ -239,10 +288,16 @@ impl SiloAuthorizer {
 
     fn resolve_scope<'a>(
         context: &'a RequestContext<'a>,
+        request: &'a AuthzRequest<'a>,
         policy: &'a SiloPolicy,
     ) -> Option<&'a StoredScope> {
-        if let Some(jwt) = context.server_extensions().get::<SiloJwtEstablished>() {
-            return Some(&jwt.scope);
+        if let Some(principal) = request.identity
+            && principal.access_key_id().starts_with(JWT_PRINCIPAL_PREFIX)
+        {
+            return context
+                .server_extensions()
+                .get::<SiloJwtEstablished>()
+                .map(|jwt| &jwt.scope);
         }
         policy.scope.as_ref()
     }
@@ -253,41 +308,23 @@ impl SiloAuthorizer {
         };
 
         if context.auth_scheme().is_presigned()
-            && let Some(raw_q) = context.raw_query()
+            && !validate_presign_expires(context.raw_query(), self.presign_max_ttl_secs)
         {
-            for pair in raw_q.split('&') {
-                if let Some((k, v)) = pair.split_once('=')
-                    && k.eq_ignore_ascii_case("X-Amz-Expires")
-                {
-                    let Ok(secs) = v.parse::<u64>() else {
-                        return Decision::Deny;
-                    };
-                    if secs == 0 || secs > self.presign_max_ttl_secs {
-                        return Decision::Deny;
-                    }
-                }
-            }
+            return Decision::Deny;
         }
 
         if request.is_anonymous() {
             let Some(bucket) = request.bucket.map(|b| b.as_str()) else {
                 return Decision::Deny;
             };
-            if policy.public_read_buckets.contains(bucket)
-                && matches!(
-                    request.action,
-                    "s3:GetObject"
-                        | "s3:GetObjectVersion"
-                        | "s3:ListBucket"
-                        | "s3:GetBucketLocation"
-                )
+            if policy.public_read_buckets.contains(bucket) && is_public_read_action(request.action)
             {
                 return Decision::Allow;
             }
             return Decision::Deny;
         }
 
-        let Some(scope) = Self::resolve_scope(context, policy) else {
+        let Some(scope) = Self::resolve_scope(context, request, policy) else {
             return Decision::Deny;
         };
 
@@ -309,7 +346,22 @@ impl SiloAuthorizer {
             None => return Decision::Deny,
         };
 
-        if scope.access.allows(scope.admin, bucket, key, required) {
+        let allowed = if required == S3Permission::Delete
+            && key.is_none()
+            && request.operation == "DeleteObjects"
+        {
+            scope.access.allows_s3(scope.admin, bucket, None, required)
+                || scope
+                    .access
+                    .has_prefix_grant_in_bucket(bucket, |p| p.delete)
+        } else {
+            scope.access.allows_s3(scope.admin, bucket, key, required)
+        };
+
+        if allowed
+            || (policy.public_read_buckets.contains(bucket)
+                && is_public_read_action(request.action))
+        {
             Decision::Allow
         } else {
             Decision::Deny
@@ -455,5 +507,25 @@ impl AuthzAuditSink for SiloAuthzAudit {
                 "S3 authorization denied"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presign_expires_decodes_percent_encoding_and_fails_closed() {
+        assert!(!validate_presign_expires(None, 300));
+        assert!(!validate_presign_expires(Some(""), 300));
+        assert!(!validate_presign_expires(Some("X-Amz-Expires=0"), 300));
+        assert!(!validate_presign_expires(Some("X-Amz-Expires=301"), 300));
+        assert!(!validate_presign_expires(Some("%58-Amz-Expires=301"), 300));
+        assert!(!validate_presign_expires(
+            Some("X-Amz-Expires=60&%58-Amz-Expires=60"),
+            300
+        ));
+        assert!(validate_presign_expires(Some("X-Amz-Expires=300"), 300));
+        assert!(validate_presign_expires(Some("%58-Amz-Expires=60"), 300));
     }
 }

@@ -19,7 +19,11 @@ async fn spawn_auth_server(dir: &Path) -> (SocketAddr, AppState) {
     let proxy_secret_path = dir.join("proxy.secret");
     let kek_path = dir.join("kek");
     std::fs::write(&hs512_path, generate_hs512_key_b64()).unwrap();
-    std::fs::write(&proxy_secret_path, "top-secret-proxy-value\n").unwrap();
+    std::fs::write(
+        &proxy_secret_path,
+        "top-secret-proxy-value-0123456789abcdef\n",
+    )
+    .unwrap();
     std::fs::write(&kek_path, generate_kek_b64()).unwrap();
 
     let cfg = Config {
@@ -90,7 +94,7 @@ async fn proxy_auth_no_fallthrough_and_web_login_exchange() {
     // Valid proxy headers + secret authenticate as admin.
     let ok = client
         .get(format!("{base}/api/v1/auth/whoami"))
-        .header("X-Proxy-Secret", "top-secret-proxy-value")
+        .header("X-Proxy-Secret", "top-secret-proxy-value-0123456789abcdef")
         .header("X-Forwarded-Preferred-Username", "alice")
         .header("X-Forwarded-Groups", "devs, servworks_admins")
         .send()
@@ -116,7 +120,7 @@ async fn proxy_auth_no_fallthrough_and_web_login_exchange() {
     let no_fallthrough = client
         .get(format!("{base}/api/v1/auth/whoami"))
         .header("Authorization", "Bearer invalid.jwt.token")
-        .header("X-Proxy-Secret", "top-secret-proxy-value")
+        .header("X-Proxy-Secret", "top-secret-proxy-value-0123456789abcdef")
         .header("X-Forwarded-Preferred-Username", "alice")
         .send()
         .await
@@ -128,7 +132,7 @@ async fn proxy_auth_no_fallthrough_and_web_login_exchange() {
         .get(format!(
             "{base}/api/v1/auth/cli-login?callback=https://evil.example/cb&state=abcdefghijklmnop"
         ))
-        .header("X-Proxy-Secret", "top-secret-proxy-value")
+        .header("X-Proxy-Secret", "top-secret-proxy-value-0123456789abcdef")
         .header("X-Forwarded-Preferred-Username", "alice")
         .send()
         .await
@@ -141,7 +145,7 @@ async fn proxy_auth_no_fallthrough_and_web_login_exchange() {
         .get(format!(
             "{base}/api/v1/auth/cli-login?callback=http://127.0.0.1:41234/cb&state={state_param}"
         ))
-        .header("X-Proxy-Secret", "top-secret-proxy-value")
+        .header("X-Proxy-Secret", "top-secret-proxy-value-0123456789abcdef")
         .header("X-Forwarded-Preferred-Username", "alice")
         .header("X-Forwarded-Groups", "servworks_admins")
         .send()

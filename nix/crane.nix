@@ -9,21 +9,32 @@ let
   };
   cargoVendorDir = craneLib.vendorCargoDeps {
     inherit src;
-    overrideVendorGitCheckout = _ps: drv:
-      drv.overrideAttrs (old: {
-        preInstall = (old.preInstall or "") + ''
-          rm -rf rdma vendor
-        '';
-        postInstall = (old.postInstall or "") + ''
-          if [ -d generated ]; then
-            cp -r generated "$out/generated"
-            find "$out" -maxdepth 5 -name '*.rs' -exec sed -i \
-              -e 's|"../../../generated/|"../../generated/|g' \
-              -e 's|"../../../../generated/|"../../../generated/|g' \
-              {} +
-          fi
-        '';
-      });
+    overrideVendorGitCheckout =
+      ps: drv:
+      let
+        isRustfsGateway = pkgs.lib.any (
+          p:
+          pkgs.lib.hasPrefix "rustfs-gateway" (p.name or "")
+          || pkgs.lib.hasInfix "rustfs/gateway" (p.source or "")
+        ) ps;
+      in
+      if isRustfsGateway then
+        drv.overrideAttrs (old: {
+          preInstall = (old.preInstall or "") + ''
+            rm -rf rdma vendor
+          '';
+          postInstall = (old.postInstall or "") + ''
+            if [ -d generated ]; then
+              cp -r generated "$out/generated"
+              find "$out" -maxdepth 5 -name '*.rs' -exec sed -i \
+                -e 's|"../../../generated/|"../../generated/|g' \
+                -e 's|"../../../../generated/|"../../../generated/|g' \
+                {} +
+            fi
+          '';
+        })
+      else
+        drv;
   };
   nativeBuildInputs = [
     pkgs.buildPackages.pkg-config

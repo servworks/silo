@@ -2,6 +2,8 @@ pub mod buckets;
 pub mod health;
 pub mod keys;
 
+use std::time::Duration;
+
 use axum::{
     Json, Router,
     http::{StatusCode, header},
@@ -9,8 +11,12 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde_json::json;
+use tower_http::{limit::RequestBodyLimitLayer, timeout::TimeoutLayer};
 
 use crate::server::{AppState, auth};
+
+const CONTROL_PLANE_BODY_LIMIT: usize = 64 * 1024;
+const CONTROL_PLANE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub enum ApiError {
@@ -20,6 +26,7 @@ pub enum ApiError {
     NotFound(String),
     Conflict(String),
     TooManyRequests,
+    ServiceUnavailable(String),
     Internal(anyhow::Error),
 }
 
@@ -46,6 +53,9 @@ impl IntoResponse for ApiError {
                 "too_many_requests",
                 "rate limit exceeded".to_owned(),
             ),
+            Self::ServiceUnavailable(msg) => {
+                (StatusCode::SERVICE_UNAVAILABLE, "service_unavailable", msg)
+            }
             Self::Internal(err) => {
                 tracing::error!(error = %err, "internal control-plane error");
                 (
@@ -65,6 +75,11 @@ pub fn control_router() -> Router<AppState> {
         .merge(keys::routes())
         .merge(buckets::routes())
         .merge(health::routes())
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            CONTROL_PLANE_TIMEOUT,
+        ))
+        .layer(RequestBodyLimitLayer::new(CONTROL_PLANE_BODY_LIMIT))
         .layer(middleware::map_response(security_headers))
 }
 

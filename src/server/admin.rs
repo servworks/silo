@@ -2,6 +2,7 @@ use std::{path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, anyhow};
 use clap::Subcommand;
+use zeroize::Zeroizing;
 
 use crate::{
     client::key::parse_access_specs,
@@ -10,7 +11,9 @@ use crate::{
         crypto::generate_kek_b64,
         db::{DbPool, tokens},
         storage::StorageBackend,
-        token::{TokenAlg, generate_hs512_key_b64, generate_mldsa65_seed_and_pk_b64},
+        token::{
+            SiloAccessExt, TokenAlg, generate_hs512_key_b64, generate_mldsa65_seed_and_pk_b64,
+        },
     },
 };
 
@@ -100,7 +103,7 @@ pub async fn run(config_path: Option<PathBuf>, cmd: AdminCommand) -> Result<()> 
         AdminCommand::Kek {
             command: KekAdminCommand::Keygen { out },
         } => {
-            let kek = generate_kek_b64();
+            let kek = Zeroizing::new(generate_kek_b64());
             write_secret_or_stdout(out.as_deref(), &kek)?;
             return Ok(());
         }
@@ -130,18 +133,12 @@ pub async fn run(config_path: Option<PathBuf>, cmd: AdminCommand) -> Result<()> 
                     .ok_or_else(|| anyhow!("[auth.token] is not configured"))?;
                 let access =
                     parse_access_specs(&buckets, &prefixes, create_bucket)?.unwrap_or_default();
+                access.validate()?;
                 let (encoded, claims, used_alg) =
                     verifier.issue(sub.clone(), ttl, admin, access, alg)?;
+                let exp = i64::try_from(claims.exp).context("token expiry overflow")?;
                 let db = DbPool::connect(&cfg.database.url).await?;
-                tokens::insert(
-                    &db,
-                    &claims.jti,
-                    &name,
-                    &sub,
-                    used_alg.as_str(),
-                    claims.exp as i64,
-                )
-                .await?;
+                tokens::insert(&db, &claims.jti, &name, &sub, used_alg.as_str(), exp).await?;
                 println!("{encoded}");
                 eprintln!(
                     "jti={} sub={} alg={} expires_at={}",
@@ -188,11 +185,12 @@ pub async fn run(config_path: Option<PathBuf>, cmd: AdminCommand) -> Result<()> 
 fn run_token_keygen(alg: TokenAlg, out: Option<PathBuf>) -> Result<()> {
     match alg {
         TokenAlg::Hs512 => {
-            let key = generate_hs512_key_b64();
+            let key = Zeroizing::new(generate_hs512_key_b64());
             write_secret_or_stdout(out.as_deref(), &key)
         }
         TokenAlg::MlDsa65 => {
             let (seed, pk) = generate_mldsa65_seed_and_pk_b64();
+            let seed = Zeroizing::new(seed);
             if let Some(ref path) = out {
                 write_secret_file(path, &seed)?;
                 let pub_path = path.with_extension("pub");
@@ -208,7 +206,7 @@ fn run_token_keygen(alg: TokenAlg, out: Option<PathBuf>) -> Result<()> {
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "alg": "ML-DSA-65",
-                        "seed": seed,
+                        "seed": seed.as_str(),
                         "public_key": pk,
                     }))?
                 );
@@ -236,14 +234,22 @@ fn write_secret_or_stdout(out: Option<&std::path::Path>, content: &str) -> Resul
 }
 
 fn write_secret_file(path: &std::path::Path, content: &str) -> Result<()> {
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, format!("{content}\n"))
-        .with_context(|| format!("writing secret file {}", path.display()))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".silo-secret-")
+        .permissions(std::fs::Permissions::from_mode(0o600))
+        .tempfile_in(parent)
+        .with_context(|| format!("creating temp secret file in {}", parent.display()))?;
+    tmp.write_all(content.as_bytes())?;
+    tmp.write_all(b"\n")?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)
+        .map_err(|e| anyhow!("persisting secret file {}: {}", path.display(), e.error))?;
     Ok(())
 }

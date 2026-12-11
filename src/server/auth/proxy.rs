@@ -2,15 +2,14 @@ use std::net::IpAddr;
 
 use axum::http::HeaderMap;
 use ipnet::IpNet;
-use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
-use crate::server::config::ProxyAuthConfig;
+pub use oath::proxy::{
+    ProxyAuthError, ProxyIdentity, SingleHeaderError, get_single_header, parse_bearer_header,
+    resolve_client_ip,
+};
 
-#[derive(Debug, Clone)]
-pub struct ProxyIdentity {
-    pub sub: String,
-    pub admin: bool,
-}
+use crate::server::config::{LoadedProxyAuth, ProxyAuthConfig};
 
 pub fn extract_proxy_identity(
     cfg: &ProxyAuthConfig,
@@ -19,45 +18,39 @@ pub fn extract_proxy_identity(
     peer_ip: Option<IpAddr>,
     is_unix_socket: bool,
     headers: &HeaderMap,
-) -> Option<ProxyIdentity> {
-    if !trusted_nets.is_empty() || cfg.trusted_unix_socket {
-        let ip_ok = peer_ip.is_some_and(|ip| trusted_nets.iter().any(|net| net.contains(&ip)));
-        let unix_ok = cfg.trusted_unix_socket && is_unix_socket;
-        if !ip_ok && !unix_ok {
-            return None;
-        }
-    }
+) -> Result<Option<ProxyIdentity>, ProxyAuthError> {
+    let secret = match proxy_secret {
+        Some(bytes) => match std::str::from_utf8(bytes) {
+            Ok(s) => Some(Zeroizing::new(s.to_owned())),
+            Err(_) => {
+                for name in [
+                    "x-proxy-secret",
+                    cfg.header.as_str(),
+                    cfg.groups_header.as_str(),
+                ] {
+                    match get_single_header(headers, name) {
+                        Ok(_) => {}
+                        Err(SingleHeaderError::Duplicate) => {
+                            return Err(ProxyAuthError::DuplicateHeader);
+                        }
+                        Err(SingleHeaderError::InvalidUtf8) => {
+                            return Err(ProxyAuthError::MalformedHeader);
+                        }
+                    }
+                }
+                return Ok(None);
+            }
+        },
+        None => None,
+    };
 
-    if let Some(expected_secret) = proxy_secret {
-        let provided = headers
-            .get("X-Proxy-Secret")
-            .and_then(|v| v.to_str().ok())
-            .map(str::as_bytes)?;
-        if provided.len() != expected_secret.len() || !bool::from(provided.ct_eq(expected_secret)) {
-            return None;
-        }
-    }
-
-    let raw_user = headers.get(&cfg.header)?.to_str().ok()?;
-    let user = raw_user.trim();
-    if user.is_empty() || user.len() > 256 || user.bytes().any(|b| b.is_ascii_control()) {
-        return None;
-    }
-
-    let mut admin = false;
-    if let Some(raw_groups) = headers
-        .get(&cfg.groups_header)
-        .and_then(|v| v.to_str().ok())
-        && raw_groups.len() <= 8192
-    {
-        admin = raw_groups
-            .split(',')
-            .map(str::trim)
-            .any(|g| !g.is_empty() && g == cfg.admin_group);
-    }
-
-    Some(ProxyIdentity {
-        sub: user.to_owned(),
-        admin,
-    })
+    let loaded = LoadedProxyAuth {
+        trusted_nets: trusted_nets.to_vec(),
+        trusted_unix_socket: cfg.trusted_unix_socket,
+        proxy_secret: secret,
+        header: cfg.header.clone(),
+        groups_header: cfg.groups_header.clone(),
+        admin_group: cfg.admin_group.clone(),
+    };
+    oath::proxy::extract_proxy_identity(&loaded, headers, peer_ip, is_unix_socket)
 }

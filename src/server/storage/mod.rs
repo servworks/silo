@@ -1,10 +1,14 @@
 pub mod ecstore;
 pub mod fs;
 
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::Result;
-use rustfs_gateway::{BucketName, ObjectKey, ServiceBuilder, UploadIdClaim};
+use rustfs_gateway::{
+    BucketName, Handler, HandlerError, HandlerResult, ObjectKey, Req, ServiceBuilder,
+    UploadIdClaim,
+    dto::{DeleteBucket, ListMultipartUploads, ListObjectVersions, ListObjects, ListObjectsV2},
+};
 use rustfs_gateway_fs::FsBackend;
 use serde::Serialize;
 
@@ -102,6 +106,47 @@ impl StorageBackend {
         }
     }
 
+    pub async fn object_size_bytes_versioned(
+        &self,
+        bucket: &str,
+        key: &str,
+        version_id: Option<&str>,
+    ) -> u64 {
+        match self {
+            Self::Fs { path, .. } => {
+                fs::object_size_bytes_versioned(path, bucket, key, version_id).await
+            }
+            Self::EcStore(inner) => {
+                inner
+                    .object_size_bytes_versioned(bucket, key, version_id)
+                    .await
+            }
+        }
+    }
+
+    pub async fn part_size_bytes(&self, bucket: &str, upload_id: &str, part_number: i32) -> u64 {
+        match self {
+            Self::Fs { path, .. } => {
+                fs::part_size_bytes(path, bucket, upload_id, part_number).await
+            }
+            Self::EcStore(inner) => inner.part_size_bytes(bucket, upload_id, part_number).await,
+        }
+    }
+
+    pub async fn upload_staged_bytes(&self, bucket: &str, upload_id: &str) -> u64 {
+        match self {
+            Self::Fs { path, .. } => fs::upload_staged_bytes(path, bucket, upload_id).await,
+            Self::EcStore(inner) => inner.upload_staged_bytes(bucket, upload_id).await,
+        }
+    }
+
+    pub async fn is_bucket_versioned(&self, bucket: &str) -> bool {
+        match self {
+            Self::Fs { path, .. } => fs::is_bucket_versioned(path, bucket).await,
+            Self::EcStore(inner) => inner.is_bucket_versioned(bucket).await,
+        }
+    }
+
     pub async fn multipart_parts_size_bytes(
         &self,
         bucket: &BucketName,
@@ -121,10 +166,24 @@ impl StorageBackend {
         }
     }
 
+    pub async fn is_healthy(&self) -> bool {
+        match self {
+            Self::Fs { path, .. } => fs::is_healthy(path).await,
+            Self::EcStore(inner) => inner.is_healthy().await,
+        }
+    }
+
+    pub async fn gc_expired_uploads(&self, max_age: Duration) -> u64 {
+        match self {
+            Self::Fs { path, .. } => fs::gc_expired_uploads(path, max_age).await,
+            Self::EcStore(inner) => inner.gc_expired_uploads(max_age).await,
+        }
+    }
+
     pub async fn topology(&self) -> TopologyReport {
         match self {
             Self::Fs { path, .. } => {
-                let online = path.is_dir();
+                let online = tokio::fs::metadata(path).await.is_ok_and(|m| m.is_dir());
                 TopologyReport {
                     backend: "fs".into(),
                     data_shards: 1,
@@ -140,6 +199,56 @@ impl StorageBackend {
                 }
             }
             Self::EcStore(inner) => inner.topology().await,
+        }
+    }
+
+    pub async fn call_list_objects(&self, req: Req<ListObjects>) -> HandlerResult<ListObjects> {
+        match self {
+            Self::Fs { inner, .. } => Handler::<ListObjects>::call(inner.as_ref(), req).await,
+            Self::EcStore(inner) => Handler::<ListObjects>::call(inner.as_ref(), req).await,
+        }
+    }
+
+    pub async fn call_list_objects_v2(
+        &self,
+        req: Req<ListObjectsV2>,
+    ) -> HandlerResult<ListObjectsV2> {
+        match self {
+            Self::Fs { inner, .. } => Handler::<ListObjectsV2>::call(inner.as_ref(), req).await,
+            Self::EcStore(inner) => Handler::<ListObjectsV2>::call(inner.as_ref(), req).await,
+        }
+    }
+
+    pub async fn call_list_object_versions(
+        &self,
+        req: Req<ListObjectVersions>,
+    ) -> HandlerResult<ListObjectVersions> {
+        match self {
+            Self::Fs { inner, .. } => {
+                Handler::<ListObjectVersions>::call(inner.as_ref(), req).await
+            }
+            Self::EcStore(_) => Err(HandlerError::not_implemented("ListObjectVersions")),
+        }
+    }
+
+    pub async fn call_list_multipart_uploads(
+        &self,
+        req: Req<ListMultipartUploads>,
+    ) -> HandlerResult<ListMultipartUploads> {
+        match self {
+            Self::Fs { inner, .. } => {
+                Handler::<ListMultipartUploads>::call(inner.as_ref(), req).await
+            }
+            Self::EcStore(inner) => {
+                Handler::<ListMultipartUploads>::call(inner.as_ref(), req).await
+            }
+        }
+    }
+
+    pub async fn call_delete_bucket(&self, req: Req<DeleteBucket>) -> HandlerResult<DeleteBucket> {
+        match self {
+            Self::Fs { inner, .. } => Handler::<DeleteBucket>::call(inner.as_ref(), req).await,
+            Self::EcStore(inner) => Handler::<DeleteBucket>::call(inner.as_ref(), req).await,
         }
     }
 }

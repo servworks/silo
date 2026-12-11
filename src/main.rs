@@ -134,7 +134,7 @@ enum Command {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    oath::tls::install_pq_crypto_provider();
 
     if let Some("gen-completions") = env::args().nth(1).as_deref() {
         return gen_completions(env::args().nth(2));

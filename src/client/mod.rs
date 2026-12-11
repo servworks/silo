@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 
 use crate::client::{
-    config::{ClientConfig, default_config_path},
+    config::{ClientConfig, default_config_path, resolve_profile},
     http::ApiClient,
 };
 
@@ -23,7 +23,7 @@ pub fn resolve_client(
         None => default_config_path()?,
     };
     let cfg = ClientConfig::load(&cfg_path)?;
-    let profile = cfg.resolve(server_override.as_deref())?;
+    let profile = resolve_profile(&cfg, server_override.as_deref())?;
     ApiClient::new(&profile)
 }
 

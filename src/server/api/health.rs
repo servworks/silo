@@ -7,7 +7,11 @@ use axum::{
 };
 use serde_json::json;
 
-use crate::server::{AppState, api::ApiError};
+use crate::server::{
+    AppState,
+    api::ApiError,
+    auth::{ClientIp, Identity},
+};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -24,14 +28,28 @@ async fn healthz() -> impl IntoResponse {
 }
 
 async fn readyz(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
-    state.db.ping().await.map_err(ApiError::Internal)?;
+    if let Err(err) = state.db.ping().await {
+        tracing::error!(error = %err, "readyz database ping failed");
+        return Err(ApiError::ServiceUnavailable("database unavailable".into()));
+    }
+    if !state.storage.is_healthy().await {
+        tracing::error!("readyz storage health check failed");
+        return Err(ApiError::ServiceUnavailable("storage unavailable".into()));
+    }
     Ok((
         StatusCode::OK,
         Json(json!({ "status": "ready", "service": "silo" })),
     ))
 }
 
-async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
+async fn metrics(
+    State(state): State<AppState>,
+    ClientIp(peer_ip): ClientIp,
+    identity: Identity,
+) -> Result<impl IntoResponse, ApiError> {
+    if !peer_ip.to_canonical().is_loopback() {
+        identity.require_admin()?;
+    }
     let s3_requests = state.metrics.s3_requests_total();
     let s3_denied = state.metrics.s3_authz_denied_total();
     let auth_tokens_issued = state.metrics.tokens_issued_total();
@@ -46,12 +64,12 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
          # TYPE silo_tokens_issued_total counter\n\
          silo_tokens_issued_total {auth_tokens_issued}\n"
     );
-    (
+    Ok((
         StatusCode::OK,
         [(
             header::CONTENT_TYPE,
             "text/plain; version=0.0.4; charset=utf-8",
         )],
         body,
-    )
+    ))
 }

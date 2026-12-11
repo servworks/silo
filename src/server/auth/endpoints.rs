@@ -1,34 +1,41 @@
-use std::{
-    net::{Ipv4Addr, Ipv6Addr},
-    time::Duration,
-};
+use std::time::Duration;
 
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use oath::flows::{
+    MAX_SSH_KEY_RAW_LEN, MAX_SSH_SIG_RAW_LEN, parse_and_validate_ssh_pubkey, validate_login_state,
+    verify_ssh_signature,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use ssh_key::{HashAlg, PublicKey as SshPublicKey, SshSig};
-use url::{Host, Url};
+use url::Url;
 use uuid::Uuid;
 
 use crate::server::{
     AppState,
-    api::{ApiError, keys::mint_ephemeral_s3_credentials},
-    auth::{Identity, flows::SSH_LOGIN_NAMESPACE},
+    api::{
+        ApiError,
+        keys::{MAX_KEY_TTL_SECS, mint_ephemeral_s3_credentials},
+    },
+    auth::{
+        AuthMethod, ClientIp, Identity,
+        flows::{NewCliCode, SSH_LOGIN_NAMESPACE},
+    },
     db::{
         ssh_keys::{self, StoredScope},
-        tokens,
+        tokens::{self, JtiStatus},
     },
-    token::{SiloAccess, unix_now},
+    token::{SiloAccess, SiloAccessExt, unix_now},
 };
 
 const LOGIN_TOKEN_TTL: Duration = Duration::from_secs(30 * 86400);
+const MAX_CALLBACK_URL_LEN: usize = 2048;
+const MAX_SSH_KEYS_PER_SUBJECT: i64 = 64;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -62,16 +69,14 @@ struct CliLoginQuery {
 }
 
 fn validate_loopback_callback(raw: &str) -> Result<Url, ApiError> {
-    let url = Url::parse(raw).map_err(|_| ApiError::BadRequest("invalid callback URL".into()))?;
-    let is_loopback = matches!(url.host(), Some(Host::Ipv4(ip)) if ip == Ipv4Addr::LOCALHOST)
-        || matches!(url.host(), Some(Host::Ipv6(ip)) if ip == Ipv6Addr::LOCALHOST);
-    if url.scheme() != "http"
-        || !is_loopback
-        || url.port().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
+    if raw.len() > MAX_CALLBACK_URL_LEN {
+        return Err(ApiError::BadRequest(
+            "callback URL exceeds max length".into(),
+        ));
+    }
+    let url = oath::flows::validate_loopback_callback(raw)
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    if !matches!(url.port(), Some(p) if p > 0) || url.query().is_some() || url.fragment().is_some()
     {
         return Err(ApiError::BadRequest(
             "callback must be http://127.0.0.1:<port>/... or http://[::1]:<port>/...".into(),
@@ -80,42 +85,36 @@ fn validate_loopback_callback(raw: &str) -> Result<Url, ApiError> {
     Ok(url)
 }
 
-fn validate_state_param(state: &str) -> Result<(), ApiError> {
-    if !(16..=256).contains(&state.len())
-        || !state
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
-    {
-        return Err(ApiError::BadRequest(
-            "state must be 16..=256 URL-safe ASCII characters".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn random_b64url(len: usize) -> String {
-    let mut bytes = vec![0u8; len];
-    rand::fill(&mut bytes[..]);
-    URL_SAFE_NO_PAD.encode(bytes)
-}
-
 async fn cli_login(
     State(state): State<AppState>,
     identity: Identity,
+    ClientIp(client_ip): ClientIp,
+    headers: HeaderMap,
     Query(query): Query<CliLoginQuery>,
 ) -> Result<Response, ApiError> {
+    if headers.get_all("sec-fetch-site").iter().any(|v| {
+        v.to_str()
+            .is_ok_and(|s| s.trim().eq_ignore_ascii_case("cross-site"))
+    }) {
+        return Err(ApiError::Forbidden(
+            "cross-site cli-login request rejected".into(),
+        ));
+    }
     identity.require_signed_in()?;
     let mut callback = validate_loopback_callback(&query.callback)?;
-    validate_state_param(&query.state)?;
+    validate_login_state(&query.state).map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
-    let code = random_b64url(32);
-    state.auth_flows.insert_cli_code(
-        code.clone(),
-        identity.sub,
-        identity.admin,
-        identity.access,
-        query.state.clone(),
-    )?;
+    let max_exp = identity.claims.as_ref().map(|c| c.exp);
+    let parent_jti = identity.jti().map(str::to_owned);
+    let code = state.auth_flows.mint_cli_code(NewCliCode {
+        sub: identity.sub,
+        admin: identity.admin,
+        access: identity.access,
+        state: query.state.clone(),
+        max_exp,
+        parent_jti,
+        client_ip,
+    })?;
     callback
         .query_pairs_mut()
         .append_pair("code", &code)
@@ -136,19 +135,39 @@ async fn mint_login_token(
     admin: bool,
     access: SiloAccess,
     label: &str,
+    max_exp: Option<u64>,
+    parent_jti: Option<&str>,
 ) -> Result<Json<Value>, ApiError> {
     let verifier = state
         .token_verifier
         .as_ref()
         .ok_or_else(|| ApiError::Internal(anyhow::anyhow!("no token signing key configured")))?;
+    let now = unix_now();
+    let ttl = match max_exp {
+        Some(cap_exp) => {
+            if cap_exp <= now {
+                return Err(ApiError::Unauthorized);
+            }
+            LOGIN_TOKEN_TTL.min(Duration::from_secs(cap_exp - now))
+        }
+        None => LOGIN_TOKEN_TTL,
+    };
     let (encoded, claims, alg) = verifier
-        .issue(sub.clone(), LOGIN_TOKEN_TTL, admin, access, None)
+        .issue_at(sub.clone(), now, ttl, admin, access, None)
         .map_err(ApiError::Internal)?;
     let exp = i64::try_from(claims.exp)
         .map_err(|e| ApiError::Internal(anyhow::anyhow!("expiry overflow: {e}")))?;
-    tokens::insert(&state.db, &claims.jti, label, &sub, alg.as_str(), exp)
-        .await
-        .map_err(ApiError::Internal)?;
+    tokens::insert_with_parent(
+        &state.db,
+        &claims.jti,
+        label,
+        &sub,
+        alg.as_str(),
+        exp,
+        parent_jti,
+    )
+    .await
+    .map_err(ApiError::Internal)?;
     state.metrics.inc_tokens_issued();
     Ok(Json(json!({
         "token": encoded,
@@ -166,7 +185,54 @@ async fn cli_exchange(
     let entry = state
         .auth_flows
         .consume_cli_code(&input.code, &input.state)?;
-    mint_login_token(&state, entry.sub, entry.admin, entry.access, "cli-login").await
+    if let Some(ref pj) = entry.scope.parent_jti
+        && tokens::check_jti(&state.db, pj)
+            .await
+            .map_err(ApiError::Internal)?
+            == JtiStatus::Revoked
+    {
+        return Err(ApiError::Unauthorized);
+    }
+    mint_login_token(
+        &state,
+        entry.sub,
+        entry.scope.admin,
+        entry.scope.access,
+        "cli-login",
+        entry.scope.max_exp,
+        entry.scope.parent_jti.as_deref(),
+    )
+    .await
+}
+
+fn canonical_ssh_pubkey_no_comment(openssh: &str) -> Result<String, ApiError> {
+    let mut parts = openssh.split_whitespace();
+    let key_type = parts
+        .next()
+        .ok_or_else(|| ApiError::BadRequest("invalid OpenSSH public key".into()))?;
+    let key_blob = parts
+        .next()
+        .ok_or_else(|| ApiError::BadRequest("invalid OpenSSH public key".into()))?;
+    match key_type {
+        "ssh-ed25519"
+        | "ecdsa-sha2-nistp256"
+        | "ecdsa-sha2-nistp384"
+        | "ssh-rsa"
+        | "sk-ssh-ed25519@openssh.com"
+        | "sk-ecdsa-sha2-nistp256@openssh.com" => {}
+        other => {
+            return Err(ApiError::BadRequest(format!(
+                "unsupported SSH key algorithm: {other}"
+            )));
+        }
+    }
+    Ok(format!("{key_type} {key_blob}"))
+}
+
+fn is_unique_violation(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<sqlx::Error>()
+        .and_then(|e| e.as_database_error())
+        .is_some_and(|d| d.is_unique_violation())
 }
 
 #[derive(Deserialize)]
@@ -190,15 +256,21 @@ async fn add_ssh_key(
             "name must be 1..=128 characters".into(),
         ));
     }
-    let pk = SshPublicKey::from_openssh(input.public_key.trim())
-        .map_err(|e| ApiError::BadRequest(format!("invalid OpenSSH public key: {e}")))?;
-    let fingerprint = pk.fingerprint(HashAlg::Sha256).to_string();
-    let canonical = pk
-        .to_openssh()
-        .map_err(|e| ApiError::BadRequest(format!("encoding OpenSSH public key: {e}")))?;
+    if input.public_key.len() > MAX_SSH_KEY_RAW_LEN {
+        return Err(ApiError::BadRequest(
+            "SSH public key exceeds 8192 byte limit".into(),
+        ));
+    }
+    let validated = parse_and_validate_ssh_pubkey(&input.public_key)
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let canonical = canonical_ssh_pubkey_no_comment(&validated.public_key)?;
+    let fingerprint = validated.fingerprint;
 
     let scope = match input.access {
         Some(req_access) => {
+            req_access
+                .validate()
+                .map_err(|e| ApiError::BadRequest(format!("invalid access policy: {e}")))?;
             if !identity.access.subsumes(identity.admin, &req_access) {
                 return Err(ApiError::Forbidden(
                     "requested SSH key permissions exceed caller permissions".into(),
@@ -215,6 +287,15 @@ async fn add_ssh_key(
         },
     };
 
+    let existing_count = ssh_keys::count_for_subject(&state.db, &identity.sub)
+        .await
+        .map_err(ApiError::Internal)?;
+    if existing_count >= MAX_SSH_KEYS_PER_SUBJECT {
+        return Err(ApiError::Conflict(format!(
+            "maximum of {MAX_SSH_KEYS_PER_SUBJECT} SSH keys per subject reached"
+        )));
+    }
+
     if ssh_keys::find_by_fingerprint(&state.db, &fingerprint)
         .await
         .map_err(ApiError::Internal)?
@@ -225,8 +306,22 @@ async fn add_ssh_key(
         ));
     }
 
+    let (parent_jti, expires_at) = if identity.auth_method == AuthMethod::Jwt {
+        let now = i64::try_from(unix_now()).unwrap_or(i64::MAX);
+        let exp = identity
+            .claims
+            .as_ref()
+            .map(|c| i64::try_from(c.exp).unwrap_or(i64::MAX));
+        if exp.is_some_and(|e| e <= now) {
+            return Err(ApiError::Unauthorized);
+        }
+        (identity.jti(), exp)
+    } else {
+        (None, None)
+    };
+
     let id = Uuid::now_v7().to_string();
-    ssh_keys::insert(
+    if let Err(err) = ssh_keys::insert(
         &state.db,
         &id,
         &identity.sub,
@@ -234,9 +329,18 @@ async fn add_ssh_key(
         &fingerprint,
         &canonical,
         &scope,
+        parent_jti,
+        expires_at,
     )
     .await
-    .map_err(ApiError::Internal)?;
+    {
+        if is_unique_violation(&err) {
+            return Err(ApiError::Conflict(
+                "SSH public key is already registered".into(),
+            ));
+        }
+        return Err(ApiError::Internal(err));
+    }
 
     Ok((
         StatusCode::CREATED,
@@ -245,6 +349,7 @@ async fn add_ssh_key(
             "name": name,
             "fingerprint": fingerprint,
             "subject": identity.sub,
+            "expires_at": expires_at,
         })),
     )
         .into_response())
@@ -283,10 +388,15 @@ async fn delete_ssh_key(
         .await
         .map_err(ApiError::Internal)?
         .ok_or_else(|| ApiError::NotFound("SSH key not found".into()))?;
-    if !identity.admin && row.subject != identity.sub {
-        return Err(ApiError::Forbidden(
-            "cannot delete another user's SSH key".into(),
-        ));
+    if !identity.admin {
+        if row.subject != identity.sub {
+            return Err(ApiError::NotFound("SSH key not found".into()));
+        }
+        if row.scope.admin || !identity.access.subsumes(false, &row.scope.access) {
+            return Err(ApiError::Forbidden(
+                "cannot delete SSH key with higher privileges".into(),
+            ));
+        }
     }
     ssh_keys::delete_by_id(&state.db, &id)
         .await
@@ -303,19 +413,27 @@ struct SshChallengeRequest {
 
 async fn ssh_challenge(
     State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
     body: Option<Json<SshChallengeRequest>>,
 ) -> Result<Json<Value>, ApiError> {
-    let username = body
-        .and_then(|Json(req)| req.username)
-        .map(|u| u.trim().to_owned())
-        .filter(|u| !u.is_empty());
-    let mut raw = [0u8; 32];
-    rand::fill(&mut raw);
-    let challenge = hex::encode(raw);
-    let challenge_id = Uuid::now_v7().to_string();
-    state
-        .auth_flows
-        .insert_ssh_challenge(challenge_id.clone(), challenge.clone(), username)?;
+    let raw_username = body.and_then(|Json(req)| req.username);
+    let username = match raw_username {
+        Some(u) => {
+            if u.len() > 256 || u.bytes().any(|b| b.is_ascii_control()) {
+                return Err(ApiError::BadRequest(
+                    "username must be at most 256 bytes without control characters".into(),
+                ));
+            }
+            let trimmed = u.trim().to_owned();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }
+        None => None,
+    };
+    let (challenge_id, challenge) = state.auth_flows.mint_ssh_challenge(username, client_ip)?;
     Ok(Json(json!({
         "challenge_id": challenge_id,
         "challenge": challenge,
@@ -336,32 +454,70 @@ async fn ssh_verify(
     State(state): State<AppState>,
     Json(input): Json<SshVerifyRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    if input.public_key.len() > MAX_SSH_KEY_RAW_LEN {
+        return Err(ApiError::BadRequest(
+            "SSH public key exceeds 8192 byte limit".into(),
+        ));
+    }
+    if input.signature.len() > MAX_SSH_SIG_RAW_LEN {
+        return Err(ApiError::BadRequest(
+            "SSH signature exceeds 16384 byte limit".into(),
+        ));
+    }
     let entry = state
         .auth_flows
         .consume_ssh_challenge(&input.challenge_id)?;
-    let pk =
-        SshPublicKey::from_openssh(input.public_key.trim()).map_err(|_| ApiError::Unauthorized)?;
-    let sig = SshSig::from_pem(input.signature.as_bytes()).map_err(|_| ApiError::Unauthorized)?;
-    pk.verify(SSH_LOGIN_NAMESPACE, entry.challenge.as_bytes(), &sig)
+    let validated =
+        parse_and_validate_ssh_pubkey(&input.public_key).map_err(|_| ApiError::Unauthorized)?;
+    let provided_canonical = canonical_ssh_pubkey_no_comment(&validated.public_key)
         .map_err(|_| ApiError::Unauthorized)?;
-
-    let fingerprint = pk.fingerprint(HashAlg::Sha256).to_string();
-    let stored = ssh_keys::find_by_fingerprint(&state.db, &fingerprint)
+    let stored = ssh_keys::find_by_fingerprint(&state.db, &validated.fingerprint)
         .await
         .map_err(ApiError::Internal)?
         .ok_or(ApiError::Unauthorized)?;
+    let now = i64::try_from(unix_now()).unwrap_or(i64::MAX);
+    if stored.expires_at.is_some_and(|e| e <= now) {
+        return Err(ApiError::Unauthorized);
+    }
+    if let Some(ref pj) = stored.parent_jti
+        && tokens::check_jti(&state.db, pj)
+            .await
+            .map_err(ApiError::Internal)?
+            == JtiStatus::Revoked
+    {
+        return Err(ApiError::Unauthorized);
+    }
     if let Some(expected_user) = entry.username
         && stored.subject != expected_user
     {
         return Err(ApiError::Unauthorized);
     }
 
+    let stored_canonical =
+        canonical_ssh_pubkey_no_comment(&stored.public_key).map_err(|_| ApiError::Unauthorized)?;
+    if stored_canonical != provided_canonical {
+        return Err(ApiError::Unauthorized);
+    }
+    let verified_fp = verify_ssh_signature(
+        &stored.public_key,
+        &entry.namespace,
+        &entry.challenge,
+        &input.signature,
+    )
+    .map_err(|_| ApiError::Unauthorized)?;
+    if verified_fp != stored.fingerprint {
+        return Err(ApiError::Unauthorized);
+    }
+
+    let max_exp = stored.expires_at.and_then(|e| u64::try_from(e).ok());
     mint_login_token(
         &state,
         stored.subject,
         stored.scope.admin,
         stored.scope.access,
         "ssh-login",
+        max_exp,
+        stored.parent_jti.as_deref(),
     )
     .await
 }
@@ -385,6 +541,13 @@ async fn s3_credentials(
     let s3_cfg = state.config.auth.s3.as_ref().ok_or_else(|| {
         ApiError::BadRequest("S3 credentials are not configured on server".into())
     })?;
+    if let Some(requested_ttl) = req.ttl_seconds
+        && (requested_ttl == 0 || requested_ttl > MAX_KEY_TTL_SECS)
+    {
+        return Err(ApiError::BadRequest(format!(
+            "ttl_seconds must be between 1 and {MAX_KEY_TTL_SECS}"
+        )));
+    }
     let ttl_secs = req
         .ttl_seconds
         .unwrap_or(s3_cfg.sts_default_ttl.as_secs())
@@ -392,6 +555,9 @@ async fn s3_credentials(
 
     let scope = match req.access {
         Some(requested) => {
+            requested
+                .validate()
+                .map_err(|e| ApiError::BadRequest(format!("invalid access policy: {e}")))?;
             if !identity.access.subsumes(identity.admin, &requested) {
                 return Err(ApiError::Forbidden(
                     "requested S3 credential permissions exceed caller permissions".into(),
@@ -408,15 +574,22 @@ async fn s3_credentials(
         },
     };
 
-    let expires_at = unix_now() + ttl_secs;
-    let minted = mint_ephemeral_s3_credentials(
-        &state,
-        &identity.sub,
-        scope,
-        identity.jti(),
-        expires_at as i64,
-    )
-    .await?;
+    let now = unix_now();
+    let mut expires_at_u64 = now
+        .checked_add(ttl_secs)
+        .ok_or_else(|| ApiError::BadRequest("ttl_seconds overflow".into()))?;
+    if let Some(claims) = &identity.claims {
+        if claims.exp <= now {
+            return Err(ApiError::Unauthorized);
+        }
+        expires_at_u64 = expires_at_u64.min(claims.exp);
+    }
+    let expires_at = i64::try_from(expires_at_u64)
+        .map_err(|_| ApiError::BadRequest("ttl_seconds overflow".into()))?;
+
+    let minted =
+        mint_ephemeral_s3_credentials(&state, &identity.sub, scope, identity.jti(), expires_at)
+            .await?;
 
     Ok(Json(json!({
         "access_key_id": minted.access_key_id,

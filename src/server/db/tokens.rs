@@ -10,6 +10,8 @@ pub struct TokenRow {
     pub name: String,
     pub subject: String,
     pub alg: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_jti: Option<String>,
     pub expires_at: i64,
     pub revoked: bool,
     pub created_at: i64,
@@ -22,6 +24,8 @@ pub enum JtiStatus {
     NotFound,
 }
 
+const TOKENS_LIST_LIMIT: i64 = 10_000;
+
 pub async fn insert(
     db: &DbPool,
     jti: &str,
@@ -30,17 +34,30 @@ pub async fn insert(
     alg: &str,
     expires_at: i64,
 ) -> Result<()> {
-    let now = unix_now() as i64;
+    insert_with_parent(db, jti, name, subject, alg, expires_at, None).await
+}
+
+pub async fn insert_with_parent(
+    db: &DbPool,
+    jti: &str,
+    name: &str,
+    subject: &str,
+    alg: &str,
+    expires_at: i64,
+    parent_jti: Option<&str>,
+) -> Result<()> {
+    let now = i64::try_from(unix_now()).unwrap_or(i64::MAX);
     match db {
         DbPool::Sqlite(pool) => {
             sqlx::query(
-                "INSERT INTO tokens (jti, name, subject, alg, expires_at, revoked, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
+                "INSERT INTO tokens (jti, name, subject, alg, parent_jti, expires_at, revoked, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
             )
             .bind(jti)
             .bind(name)
             .bind(subject)
             .bind(alg)
+            .bind(parent_jti)
             .bind(expires_at)
             .bind(now)
             .execute(pool)
@@ -48,13 +65,14 @@ pub async fn insert(
         }
         DbPool::Postgres(pool) => {
             sqlx::query(
-                "INSERT INTO tokens (jti, name, subject, alg, expires_at, revoked, created_at)
-                 VALUES ($1, $2, $3, $4, $5, FALSE, $6)",
+                "INSERT INTO tokens (jti, name, subject, alg, parent_jti, expires_at, revoked, created_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, FALSE, $7)",
             )
             .bind(jti)
             .bind(name)
             .bind(subject)
             .bind(alg)
+            .bind(parent_jti)
             .bind(expires_at)
             .bind(now)
             .execute(pool)
@@ -77,7 +95,7 @@ pub async fn check_jti(db: &DbPool, jti: &str) -> Result<JtiStatus> {
             Ok(match row {
                 None => JtiStatus::NotFound,
                 Some(r) => {
-                    let rev: i64 = r.get(0);
+                    let rev: i64 = r.try_get(0)?;
                     if rev != 0 {
                         JtiStatus::Revoked
                     } else {
@@ -94,7 +112,7 @@ pub async fn check_jti(db: &DbPool, jti: &str) -> Result<JtiStatus> {
             Ok(match row {
                 None => JtiStatus::NotFound,
                 Some(r) => {
-                    let rev: bool = r.get(0);
+                    let rev: bool = r.try_get(0)?;
                     if rev {
                         JtiStatus::Revoked
                     } else {
@@ -107,11 +125,12 @@ pub async fn check_jti(db: &DbPool, jti: &str) -> Result<JtiStatus> {
 }
 
 /// Revokes a token by jti, inserting a tombstone row if minted externally,
-/// and cascades revocation to any ephemeral S3 keys derived from this jti.
+/// and cascades revocation to derived tokens, S3 keys, and SSH keys.
 pub async fn revoke(db: &DbPool, jti: &str) -> Result<()> {
-    let now = unix_now() as i64;
+    let now = i64::try_from(unix_now()).unwrap_or(i64::MAX);
     match db {
         DbPool::Sqlite(pool) => {
+            let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
             sqlx::query(
                 "INSERT INTO tokens (jti, name, subject, alg, expires_at, revoked, created_at)
                  VALUES (?1, 'revoked-tombstone', '', '', 0, 1, ?2)
@@ -119,14 +138,54 @@ pub async fn revoke(db: &DbPool, jti: &str) -> Result<()> {
             )
             .bind(jti)
             .bind(now)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
-            sqlx::query("UPDATE s3_access_keys SET revoked = 1 WHERE parent_jti = ?1")
-                .bind(jti)
-                .execute(pool)
-                .await?;
+            sqlx::query(
+                "UPDATE tokens SET revoked = 1
+                 WHERE jti IN (
+                     WITH RECURSIVE chain(jti) AS (
+                         SELECT ?1
+                         UNION
+                         SELECT t.jti FROM tokens t INNER JOIN chain c ON t.parent_jti = c.jti
+                     )
+                     SELECT jti FROM chain
+                 )",
+            )
+            .bind(jti)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE s3_access_keys SET revoked = 1
+                 WHERE parent_jti IN (
+                     WITH RECURSIVE chain(jti) AS (
+                         SELECT ?1
+                         UNION
+                         SELECT t.jti FROM tokens t INNER JOIN chain c ON t.parent_jti = c.jti
+                     )
+                     SELECT jti FROM chain
+                 )",
+            )
+            .bind(jti)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "DELETE FROM ssh_keys
+                 WHERE parent_jti IN (
+                     WITH RECURSIVE chain(jti) AS (
+                         SELECT ?1
+                         UNION
+                         SELECT t.jti FROM tokens t INNER JOIN chain c ON t.parent_jti = c.jti
+                     )
+                     SELECT jti FROM chain
+                 )",
+            )
+            .bind(jti)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
         }
         DbPool::Postgres(pool) => {
+            let mut tx = pool.begin().await?;
             sqlx::query(
                 "INSERT INTO tokens (jti, name, subject, alg, expires_at, revoked, created_at)
                  VALUES ($1, 'revoked-tombstone', '', '', 0, TRUE, $2)
@@ -134,58 +193,115 @@ pub async fn revoke(db: &DbPool, jti: &str) -> Result<()> {
             )
             .bind(jti)
             .bind(now)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
-            sqlx::query("UPDATE s3_access_keys SET revoked = TRUE WHERE parent_jti = $1")
-                .bind(jti)
-                .execute(pool)
-                .await?;
+            sqlx::query(
+                "WITH RECURSIVE chain(jti) AS (
+                     SELECT $1::TEXT
+                     UNION
+                     SELECT t.jti FROM tokens t INNER JOIN chain c ON t.parent_jti = c.jti
+                 )
+                 UPDATE tokens SET revoked = TRUE WHERE jti IN (SELECT jti FROM chain)",
+            )
+            .bind(jti)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "WITH RECURSIVE chain(jti) AS (
+                     SELECT $1::TEXT
+                     UNION
+                     SELECT t.jti FROM tokens t INNER JOIN chain c ON t.parent_jti = c.jti
+                 )
+                 UPDATE s3_access_keys SET revoked = TRUE WHERE parent_jti IN (SELECT jti FROM chain)",
+            )
+            .bind(jti)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "WITH RECURSIVE chain(jti) AS (
+                     SELECT $1::TEXT
+                     UNION
+                     SELECT t.jti FROM tokens t INNER JOIN chain c ON t.parent_jti = c.jti
+                 )
+                 DELETE FROM ssh_keys WHERE parent_jti IN (SELECT jti FROM chain)",
+            )
+            .bind(jti)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
         }
     }
     Ok(())
+}
+
+pub async fn prune_expired_non_revoked(db: &DbPool) -> Result<u64> {
+    let now = i64::try_from(unix_now()).unwrap_or(i64::MAX);
+    let affected = match db {
+        DbPool::Sqlite(pool) => sqlx::query(
+            "DELETE FROM tokens WHERE revoked = 0 AND expires_at > 0 AND expires_at <= ?1",
+        )
+        .bind(now)
+        .execute(pool)
+        .await?
+        .rows_affected(),
+        DbPool::Postgres(pool) => sqlx::query(
+            "DELETE FROM tokens WHERE revoked = FALSE AND expires_at > 0 AND expires_at <= $1",
+        )
+        .bind(now)
+        .execute(pool)
+        .await?
+        .rows_affected(),
+    };
+    Ok(affected)
 }
 
 pub async fn list(db: &DbPool) -> Result<Vec<TokenRow>> {
     match db {
         DbPool::Sqlite(pool) => {
             let rows = sqlx::query(
-                "SELECT jti, name, subject, alg, expires_at, revoked, created_at
-                 FROM tokens ORDER BY created_at DESC",
+                "SELECT jti, name, subject, alg, parent_jti, expires_at, revoked, created_at
+                 FROM tokens ORDER BY created_at DESC LIMIT ?1",
             )
+            .bind(TOKENS_LIST_LIMIT)
             .fetch_all(pool)
             .await?;
-            Ok(rows
-                .into_iter()
-                .map(|r| TokenRow {
-                    jti: r.get(0),
-                    name: r.get(1),
-                    subject: r.get(2),
-                    alg: r.get(3),
-                    expires_at: r.get(4),
-                    revoked: r.get::<i64, _>(5) != 0,
-                    created_at: r.get(6),
+            rows.iter()
+                .map(|r| {
+                    Ok(TokenRow {
+                        jti: r.try_get(0)?,
+                        name: r.try_get(1)?,
+                        subject: r.try_get(2)?,
+                        alg: r.try_get(3)?,
+                        parent_jti: r.try_get(4)?,
+                        expires_at: r.try_get(5)?,
+                        revoked: r.try_get::<i64, _>(6)? != 0,
+                        created_at: r.try_get(7)?,
+                    })
                 })
-                .collect())
+                .collect()
         }
         DbPool::Postgres(pool) => {
             let rows = sqlx::query(
-                "SELECT jti, name, subject, alg, expires_at, revoked, created_at
-                 FROM tokens ORDER BY created_at DESC",
+                "SELECT jti, name, subject, alg, parent_jti, expires_at, revoked, created_at
+                 FROM tokens ORDER BY created_at DESC LIMIT $1",
             )
+            .bind(TOKENS_LIST_LIMIT)
             .fetch_all(pool)
             .await?;
-            Ok(rows
-                .into_iter()
-                .map(|r| TokenRow {
-                    jti: r.get(0),
-                    name: r.get(1),
-                    subject: r.get(2),
-                    alg: r.get(3),
-                    expires_at: r.get(4),
-                    revoked: r.get(5),
-                    created_at: r.get(6),
+            rows.iter()
+                .map(|r| {
+                    Ok(TokenRow {
+                        jti: r.try_get(0)?,
+                        name: r.try_get(1)?,
+                        subject: r.try_get(2)?,
+                        alg: r.try_get(3)?,
+                        parent_jti: r.try_get(4)?,
+                        expires_at: r.try_get(5)?,
+                        revoked: r.try_get(6)?,
+                        created_at: r.try_get(7)?,
+                    })
                 })
-                .collect())
+                .collect()
         }
     }
 }

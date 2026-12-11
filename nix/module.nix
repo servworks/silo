@@ -12,67 +12,149 @@ let
   cfg = config.services.silo;
   format = pkgs.formats.toml { };
 
-  usesRuntimeAuthFiles = cfg.credentials != { } || (cfg.settings.auth or null) != null;
+  generatedConfigFile = format.generate "server.toml" cfg.settings;
+  usingGeneratedConfig = cfg.configFile == generatedConfigFile;
+
+  isSafeRuntimePath =
+    p:
+    let
+      s = toString p;
+    in
+    (lib.hasPrefix "/" s || lib.hasPrefix "$CREDENTIALS_DIRECTORY/" s)
+    && !lib.hasPrefix "/nix/store/" s;
+
+  secretFilePaths =
+    let
+      auth = cfg.settings.auth or { };
+      token = auth.token or { };
+      proxy = auth.proxy or { };
+      s3 = auth.s3 or { };
+      tls = cfg.settings.tls or { };
+      pick = attrs: keys: lib.filter (v: v != null) (map (k: attrs.${k} or null) keys);
+    in
+    (pick token [
+      "hs512-secret-file"
+      "hs512_secret_file"
+      "mldsa65-secret-file"
+      "mldsa65_secret_file"
+      "hs256-secret-file"
+      "hs256_secret_file"
+    ])
+    ++ (pick proxy [
+      "proxy-secret-file"
+      "proxy_secret_file"
+    ])
+    ++ (pick s3 [
+      "kek-file"
+      "kek_file"
+    ])
+    ++ (pick tls [
+      "key-file"
+      "key_file"
+    ]);
 
   checkedConfigFile =
-    if usesRuntimeAuthFiles then
-      cfg.configFile
-    else
+    if usingGeneratedConfig then
       pkgs.runCommand "checked-silo-server.toml"
         {
           configFile = cfg.configFile;
         }
         ''
-          ${cfg.package}/bin/silo serve --mode check-config -f $configFile
-          cat <$configFile >$out
-        '';
+          ${cfg.package}/bin/silo serve --mode check-config -f "$configFile"
+          cp "$configFile" "$out"
+        ''
+    else
+      cfg.configFile;
+
+  isLocalDefault = p: p == "/var/lib/silo" || lib.hasPrefix "/var/lib/silo/" p;
+
+  extraStoragePaths =
+    let
+      storage = cfg.settings.storage or { };
+      fsPathStr = if (storage.path or null) != null then toString storage.path else "";
+      fsPath = lib.optionals (
+        (storage.type or "") == "fs"
+        && (storage.path or null) != null
+        && lib.hasPrefix "/" fsPathStr
+        && !isLocalDefault fsPathStr
+      ) [ fsPathStr ];
+      ecVolumes = lib.filter (v: lib.hasPrefix "/" v && !isLocalDefault v) (
+        map toString (storage.volumes or [ ])
+      );
+    in
+    fsPath ++ ecVolumes;
+
+  extraDbPaths =
+    let
+      url = cfg.settings.database.url or "";
+      withoutScheme =
+        if lib.hasPrefix "sqlite://" url then
+          lib.removePrefix "sqlite://" url
+        else if lib.hasPrefix "sqlite:" url then
+          lib.removePrefix "sqlite:" url
+        else
+          "";
+      dbFile = builtins.head (lib.splitString "?" withoutScheme);
+      dbDir = builtins.dirOf dbFile;
+    in
+    lib.optionals (lib.hasPrefix "/" dbFile && dbDir != "/" && !isLocalDefault dbDir) [ dbDir ];
+
+  extraReadWritePaths = lib.unique (extraStoragePaths ++ extraDbPaths);
 
   siloAdminShim = pkgs.writeShellScript "silo-admin-shim" ''
-    if [ -n "$SILO_ADMIN_PWD" ]; then
-      cd "$SILO_ADMIN_PWD" || >&2 echo "Warning: Failed to change directory to $SILO_ADMIN_PWD"
+    if [ -n "''${SILO_ADMIN_PWD:-}" ]; then
+      cd -- "$SILO_ADMIN_PWD" || >&2 printf 'Warning: Failed to change directory to %s\n' "$SILO_ADMIN_PWD"
     fi
 
-    exec ${cfg.package}/bin/silo admin -f ${checkedConfigFile} "$@"
+    exec ${lib.escapeShellArg "${cfg.package}/bin/silo"} admin -f ${lib.escapeShellArg "${checkedConfigFile}"} "$@"
   '';
+
+  siloAdminRunArgs =
+    [
+      "--quiet"
+      "--pipe"
+      "--pty"
+      "--wait"
+      "--collect"
+      "--service-type=exec"
+    ]
+    ++ lib.optionals (cfg.environmentFile != null) [
+      "--property=EnvironmentFile=${cfg.environmentFile}"
+    ]
+    ++ lib.mapAttrsToList (name: path: "--property=LoadCredential=${name}:${path}") cfg.credentials
+    ++ [
+      "--property=StateDirectory=silo"
+      "--property=StateDirectoryMode=0750"
+      "--property=User=${cfg.user}"
+      "--property=Group=${cfg.group}"
+      "--property=UMask=0077"
+    ]
+    ++ map (p: "--property=ReadWritePaths=${p}") extraReadWritePaths
+    ++ [
+      "--working-directory=/"
+    ];
 
   siloAdminWrapper = pkgs.writeShellScriptBin "silo-admin" ''
     exec systemd-run \
-      --quiet \
-      --pipe \
-      --pty \
-      --wait \
-      --collect \
-      --service-type=exec \
-      ${lib.optionalString (cfg.environmentFile != null) "--property=EnvironmentFile=${cfg.environmentFile} \\"}
-      ${lib.concatMapStringsSep "\n      " (c: "--property=LoadCredential=${c} \\") (lib.mapAttrsToList (name: path: "${name}:${path}") cfg.credentials)}
-      --property=DynamicUser=yes \
-      --property=User=${cfg.user} \
-      --property=Environment=SILO_ADMIN_PWD=$(pwd) \
-      --working-directory / \
+      ${lib.escapeShellArgs siloAdminRunArgs} \
+      "--setenv=SILO_ADMIN_PWD=$PWD" \
       -- \
-      ${siloAdminShim} "$@"
+      ${lib.escapeShellArg "${siloAdminShim}"} "$@"
   '';
 
   hasLocalPostgresDB =
     let
       url = cfg.settings.database.url or "";
+      isPostgres = lib.hasPrefix "postgresql://" url || lib.hasPrefix "postgres://" url;
       localStrings = [
         "localhost"
         "127.0.0.1"
+        "::1"
         "/run/postgresql"
       ];
       hasLocalStrings = lib.any (lib.flip lib.hasInfix url) localStrings;
     in
-    config.services.postgresql.enable && lib.hasPrefix "postgresql://" url && hasLocalStrings;
-
-  extraStoragePaths =
-    let
-      storage = cfg.settings.storage or { };
-      isLocalDefault = p: p == "/var/lib/silo" || lib.hasPrefix "/var/lib/silo/" p;
-      fsPath = lib.optionals ((storage.type or "") == "fs" && (storage.path or null) != null && !isLocalDefault storage.path) [ storage.path ];
-      ecVolumes = lib.filter (v: lib.hasPrefix "/" v && !isLocalDefault v) (storage.volumes or [ ]);
-    in
-    fsPath ++ ecVolumes;
+    config.services.postgresql.enable && isPostgres && hasLocalStrings;
 in
 {
   options.services.silo = {
@@ -85,7 +167,7 @@ in
     };
 
     environmentFile = lib.mkOption {
-      type = types.nullOr types.path;
+      type = types.nullOr types.str;
       default = null;
       description = "Optional EnvironmentFile loaded into silo.service.";
     };
@@ -116,7 +198,7 @@ in
 
     configFile = lib.mkOption {
       type = types.path;
-      default = format.generate "server.toml" cfg.settings;
+      default = generatedConfigFile;
       defaultText = "generated from `services.silo.settings`";
       description = "Path to an existing silo configuration file.";
     };
@@ -134,26 +216,51 @@ in
   config = lib.mkIf cfg.enable {
     assertions = [
       {
-        assertion = cfg.environmentFile != null || (cfg.settings.auth or null) != null;
-        message = "Either services.silo.environmentFile or services.silo.settings.auth must be configured.";
+        assertion =
+          !usingGeneratedConfig
+          || cfg.environmentFile != null
+          || (cfg.settings.auth or null) != null;
+        message = "Either services.silo.configFile, services.silo.environmentFile, or services.silo.settings.auth must be configured.";
       }
       {
-        assertion = cfg.environmentFile == null || !lib.isStorePath cfg.environmentFile;
+        assertion = cfg.environmentFile == null || isSafeRuntimePath cfg.environmentFile;
         message = "services.silo.environmentFile must be an absolute path outside the Nix store.";
       }
       {
-        assertion = lib.all (path: lib.hasPrefix "/" path && !lib.hasPrefix "/nix/store/" path) (builtins.attrValues cfg.credentials);
+        assertion = lib.all isSafeRuntimePath (builtins.attrValues cfg.credentials);
         message = "services.silo.credentials source files must be absolute runtime paths outside the Nix store.";
+      }
+      {
+        assertion = lib.all isSafeRuntimePath secretFilePaths;
+        message = "Secret file paths in services.silo.settings.{auth.token,auth.proxy,auth.s3,tls} must be absolute runtime paths outside the Nix store.";
       }
     ];
 
     services.silo.settings = {
       database.url = lib.mkDefault "sqlite:///var/lib/silo/silo.db?mode=rwc";
-      storage = lib.mkDefault {
-        type = "fs";
-        path = "/var/lib/silo/data";
+      storage = {
+        type = lib.mkDefault "fs";
+        path = lib.mkIf ((cfg.settings.storage.type or "fs") == "fs") (
+          lib.mkDefault "/var/lib/silo/data"
+        );
       };
     };
+
+    users.users = lib.mkIf (cfg.user == "silo") {
+      silo = {
+        isSystemUser = true;
+        group = cfg.group;
+        home = "/var/lib/silo";
+      };
+    };
+
+    users.groups = lib.mkIf (cfg.group == "silo") {
+      silo = { };
+    };
+
+    systemd.tmpfiles.rules = map (
+      dir: "d ${dir} 0750 ${cfg.user} ${cfg.group} -"
+    ) extraReadWritePaths;
 
     systemd.services.silo = {
       wantedBy = [ "multi-user.target" ];
@@ -162,14 +269,13 @@ in
       wants = [ "network-online.target" ];
 
       serviceConfig = {
-        ExecStart = "${cfg.package}/bin/silo serve -f ${checkedConfigFile} --mode ${cfg.mode}";
+        ExecStart = "${lib.escapeShellArg "${cfg.package}/bin/silo"} serve -f ${lib.escapeShellArg "${checkedConfigFile}"} --mode ${lib.escapeShellArg cfg.mode}";
         EnvironmentFile = lib.mkIf (cfg.environmentFile != null) cfg.environmentFile;
         LoadCredential = lib.mkIf (cfg.credentials != { }) (
           lib.mapAttrsToList (name: path: "${name}:${path}") cfg.credentials
         );
         StateDirectory = "silo";
         StateDirectoryMode = "0750";
-        DynamicUser = true;
         User = cfg.user;
         Group = cfg.group;
         Restart = "on-failure";
@@ -194,7 +300,7 @@ in
         ProtectKernelTunables = true;
         ProtectProc = "invisible";
         ProtectSystem = "strict";
-        ReadWritePaths = extraStoragePaths;
+        ReadWritePaths = extraReadWritePaths;
         RemoveIPC = true;
         RestrictAddressFamilies = [
           "AF_INET"

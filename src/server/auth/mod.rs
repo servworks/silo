@@ -2,18 +2,20 @@ pub mod endpoints;
 pub mod flows;
 pub mod proxy;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use axum::{
     extract::{ConnectInfo, FromRequestParts},
-    http::{HeaderMap, header, request::Parts},
+    http::request::Parts,
 };
+
+pub use oath::proxy::{parse_bearer_header, resolve_client_ip};
 
 use crate::server::{
     AppState,
     api::ApiError,
     db::tokens::{self, JtiStatus},
-    token::{Claims, S3Permission, SiloAccess},
+    token::{Claims, S3Permission, SiloAccess, SiloAccessExt},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,7 +77,7 @@ impl Identity {
     }
 
     pub fn allows(&self, bucket: &str, key: Option<&str>, perm: S3Permission) -> bool {
-        self.signed_in() && self.access.allows(self.admin, bucket, key, perm)
+        self.signed_in() && self.access.allows_s3(self.admin, bucket, key, perm)
     }
 
     pub fn jti(&self) -> Option<&str> {
@@ -133,22 +135,26 @@ pub async fn authenticate_bearer(state: &AppState, raw_token: &str) -> Result<Id
     })
 }
 
-pub fn parse_bearer_header(headers: &HeaderMap) -> Option<Result<&str, ()>> {
-    let raw = headers.get(header::AUTHORIZATION)?;
-    let Ok(text) = raw.to_str() else {
-        return Some(Err(()));
-    };
-    let mut parts = text.split_whitespace();
-    let Some(scheme) = parts.next() else {
-        return Some(Err(()));
-    };
-    let Some(token) = parts.next() else {
-        return Some(Err(()));
-    };
-    if parts.next().is_some() || !scheme.eq_ignore_ascii_case("bearer") || token.is_empty() {
-        return Some(Err(()));
+#[derive(Debug, Clone, Copy)]
+pub struct ClientIp(pub IpAddr);
+
+impl FromRequestParts<AppState> for ClientIp {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let peer_ip = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ci| ci.0.ip());
+        Ok(Self(resolve_client_ip(
+            peer_ip,
+            &parts.headers,
+            &state.trusted_proxy_nets,
+        )))
     }
-    Some(Ok(token))
 }
 
 impl FromRequestParts<AppState> for Identity {
@@ -163,19 +169,15 @@ impl FromRequestParts<AppState> for Identity {
             return authenticate_bearer(state, token).await;
         }
 
-        if let Some(proxy_cfg) = &state.config.auth.proxy {
+        if let Some(loaded_proxy) = &state.proxy_auth {
             let peer_ip = parts
                 .extensions
                 .get::<ConnectInfo<SocketAddr>>()
                 .map(|ci| ci.0.ip());
-            if let Some(pid) = proxy::extract_proxy_identity(
-                proxy_cfg,
-                &state.trusted_proxy_nets,
-                state.proxy_secret.as_deref().map(Vec::as_slice),
-                peer_ip,
-                false,
-                &parts.headers,
-            ) {
+            let extracted =
+                oath::proxy::extract_proxy_identity(loaded_proxy, &parts.headers, peer_ip, false)
+                    .map_err(|_| ApiError::Unauthorized)?;
+            if let Some(pid) = extracted {
                 return Ok(Identity {
                     sub: pid.sub,
                     admin: pid.admin,

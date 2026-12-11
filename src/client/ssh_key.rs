@@ -38,7 +38,7 @@ pub async fn run(api: &ApiClient, cmd: SshKeyCommand) -> Result<()> {
             let resp = api
                 .api_json(
                     Method::POST,
-                    "auth/ssh-keys",
+                    &["auth", "ssh-keys"],
                     &[],
                     Some(json!({ "name": name, "public_key": public_key.trim() })),
                 )
@@ -48,12 +48,12 @@ pub async fn run(api: &ApiClient, cmd: SshKeyCommand) -> Result<()> {
         SshKeyCommand::List { all } => {
             let query = if all { vec![("all", "true")] } else { vec![] };
             let resp = api
-                .api_json(Method::GET, "auth/ssh-keys", &query, None)
+                .api_json(Method::GET, &["auth", "ssh-keys"], &query, None)
                 .await?;
             print_json(&resp)
         }
         SshKeyCommand::Revoke { id } => {
-            api.api_json(Method::DELETE, &format!("auth/ssh-keys/{id}"), &[], None)
+            api.api_json(Method::DELETE, &["auth", "ssh-keys", &id], &[], None)
                 .await?;
             eprintln!("Revoked SSH key {id}");
             Ok(())

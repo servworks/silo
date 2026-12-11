@@ -19,7 +19,11 @@ use ipnet::IpNet;
 use rustfs_gateway::S3Service;
 
 use crate::server::{
-    auth::flows::AuthFlows, config::Config, crypto::Kek, db::DbPool, storage::StorageBackend,
+    auth::flows::AuthFlows,
+    config::{Config, LoadedProxyAuth},
+    crypto::Kek,
+    db::DbPool,
+    storage::StorageBackend,
     token::TokenVerifier,
 };
 
@@ -62,7 +66,7 @@ pub struct AppState {
     pub db: DbPool,
     pub token_verifier: Option<TokenVerifier>,
     pub trusted_proxy_nets: Arc<Vec<IpNet>>,
-    pub proxy_secret: Option<Arc<Vec<u8>>>,
+    pub proxy_auth: Option<LoadedProxyAuth>,
     pub s3_kek: Option<Kek>,
     pub auth_flows: Arc<AuthFlows>,
     pub storage: StorageBackend,
@@ -74,14 +78,11 @@ impl AppState {
     pub async fn initialize(config: Config) -> Result<Self> {
         config.validate()?;
         let token_verifier = config.load_token_verifier()?;
-        let trusted_proxy_nets = config
-            .auth
-            .proxy
+        let proxy_auth = config.load_proxy_auth()?;
+        let trusted_proxy_nets = proxy_auth
             .as_ref()
-            .map(|p| p.parsed_nets())
-            .transpose()?
+            .map(|p| p.trusted_nets.clone())
             .unwrap_or_default();
-        let proxy_secret = config.load_proxy_secret()?.map(Arc::new);
         let s3_kek = config.load_s3_kek()?;
         let db = DbPool::connect(&config.database.url).await?;
         let storage = StorageBackend::open(&config.storage, &config.region)?;
@@ -98,7 +99,7 @@ impl AppState {
             db,
             token_verifier,
             trusted_proxy_nets: Arc::new(trusted_proxy_nets),
-            proxy_secret,
+            proxy_auth,
             s3_kek,
             auth_flows: Arc::default(),
             storage,

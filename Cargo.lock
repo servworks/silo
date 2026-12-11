@@ -2250,6 +2250,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "oath"
+version = "0.2.0"
+source = "git+https://github.com/servworks/gate.git?tag=v0.2.0#16f3512f23bc88891c1c1653894f047bdb5bda1e"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "fips204",
+ "glob",
+ "hex",
+ "hmac 0.13.0",
+ "http",
+ "humantime-serde",
+ "ipnet",
+ "libc",
+ "rand 0.10.5",
+ "reqwest",
+ "rustls",
+ "rustls-pemfile",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "ssh-key",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+ "url",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3432,8 +3465,8 @@ dependencies = [
  "hyper",
  "hyper-util",
  "ipnet",
- "libc",
  "md-5 0.11.0",
+ "oath",
  "rand 0.10.5",
  "reqwest",
  "rustfs-erasure-codec",
@@ -3442,12 +3475,10 @@ dependencies = [
  "rustfs-gateway-stream",
  "rustfs-gateway-types",
  "rustls",
- "rustls-pemfile",
  "serde",
  "serde_json",
  "sha2 0.11.3",
  "sqlx",
- "ssh-key",
  "subtle",
  "tempfile",
  "thiserror",
@@ -4092,6 +4123,7 @@ dependencies = [
  "http-body-util",
  "percent-encoding",
  "pin-project-lite",
+ "tokio",
  "tower-layer",
  "tower-service",
  "tracing",

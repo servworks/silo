@@ -17,6 +17,9 @@ path = "src/main.rs"
 doc = false
 
 [dependencies]
+# Shared Servworks Auth, PQ JWS, Proxy Auth, Flows, PQ TLS & CLI Config
+oath = { git = "https://github.com/servworks/gate.git", tag = "v0.2.0", features = ["full"] }
+
 # RustFS S3 Protocol Gateway (Rings 0 & 1 only; Ring 2 & IAM excluded)
 rustfs-gateway = { git = "https://github.com/rustfs/gateway.git", rev = "99271689c945141a48683028cd2a83f760c4edf5", default-features = false }
 rustfs-gateway-fs = { git = "https://github.com/rustfs/gateway.git", rev = "99271689c945141a48683028cd2a83f760c4edf5", default-features = false }
@@ -36,13 +39,11 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "server-graceful"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream"] }
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "prefer-post-quantum"] }
-rustls-pemfile = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tokio-util = { version = "0.7", features = ["io"] }
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.7", features = ["trace", "limit"] }
+tower-http = { version = "0.7", features = ["trace", "limit", "timeout"] }
 
 # Security, PQ Auth & Cryptography
 aes-gcm = "0.11"
@@ -53,7 +54,6 @@ hmac = "0.13"
 md-5 = "0.11"
 rand = "0.10"
 sha2 = "0.11"
-ssh-key = { version = "0.6", features = ["crypto", "ed25519", "ecdsa", "rsa", "alloc"] }
 subtle = "2"
 zeroize = { version = "1.9", features = ["zeroize_derive"] }
 
@@ -69,7 +69,6 @@ glob = "0.3"
 humantime = "2"
 humantime-serde = "1"
 ipnet = "2"
-libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
@@ -84,6 +83,7 @@ uuid = { version = "1", features = ["v4", "v7", "serde"] }
 aws-config = { version = "1.8", default-features = false, features = ["rustls", "rt-tokio"] }
 aws-credential-types = "1.2"
 aws-sdk-s3 = { version = "1", default-features = false, features = ["rustls", "rt-tokio"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "prefer-post-quantum"] }
 
 [profile.release]
 lto = "thin"

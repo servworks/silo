@@ -9,6 +9,11 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+pub const MAX_KEY_TTL_SECS: u64 = 10 * 365 * 86400;
+const MAX_S3_KEYS_PER_SUBJECT: i64 = 64;
+const MAX_EPHEMERAL_S3_KEYS_PER_SUBJECT: i64 = 256;
 
 use crate::server::{
     AppState,
@@ -19,10 +24,10 @@ use crate::server::{
         s3_keys::{self, NewS3Key},
         ssh_keys::StoredScope,
     },
-    token::{SiloAccess, unix_now},
+    token::{SiloAccess, SiloAccessExt, unix_now},
 };
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct SealedKeyPayload {
     pub secret_access_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -65,6 +70,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/keys/{access_key_id}", delete(revoke_key))
 }
 
+#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct MintedS3Credentials {
     pub access_key_id: String,
     pub secret_access_key: String,
@@ -83,16 +89,16 @@ fn generate_access_key_id(prefix: &str) -> String {
     out
 }
 
-fn generate_secret_key() -> String {
-    let mut raw = [0u8; 30];
-    rand::fill(&mut raw);
-    URL_SAFE_NO_PAD.encode(raw)
+fn generate_secret_key() -> Zeroizing<String> {
+    let mut raw = Zeroizing::new([0u8; 30]);
+    rand::fill(&mut *raw);
+    Zeroizing::new(URL_SAFE_NO_PAD.encode(*raw))
 }
 
-fn generate_session_token() -> String {
-    let mut raw = [0u8; 48];
-    rand::fill(&mut raw);
-    URL_SAFE_NO_PAD.encode(raw)
+fn generate_session_token() -> Zeroizing<String> {
+    let mut raw = Zeroizing::new([0u8; 48]);
+    rand::fill(&mut *raw);
+    Zeroizing::new(URL_SAFE_NO_PAD.encode(*raw))
 }
 
 pub async fn mint_ephemeral_s3_credentials(
@@ -107,6 +113,12 @@ pub async fn mint_ephemeral_s3_credentials(
         .as_ref()
         .ok_or_else(|| ApiError::BadRequest("S3 KEK is not configured on server".into()))?;
     let _ = s3_keys::prune_expired_ephemeral(&state.db).await;
+    let active_ephemeral = s3_keys::count_active_ephemeral_for_subject(&state.db, subject)
+        .await
+        .map_err(ApiError::Internal)?;
+    if active_ephemeral >= MAX_EPHEMERAL_S3_KEYS_PER_SUBJECT {
+        return Err(ApiError::TooManyRequests);
+    }
 
     let access_key_id = generate_access_key_id("SILT");
     let secret_access_key = generate_secret_key();
@@ -143,8 +155,8 @@ pub async fn mint_ephemeral_s3_credentials(
 
     Ok(MintedS3Credentials {
         access_key_id,
-        secret_access_key,
-        session_token,
+        secret_access_key: (*secret_access_key).clone(),
+        session_token: (*session_token).clone(),
         expires_at,
     })
 }
@@ -178,6 +190,9 @@ async fn create_key(
 
     let scope = match input.access {
         Some(requested) => {
+            requested
+                .validate()
+                .map_err(|e| ApiError::BadRequest(format!("invalid access policy: {e}")))?;
             if !identity.access.subsumes(identity.admin, &requested) {
                 return Err(ApiError::Forbidden(
                     "requested S3 key permissions exceed caller permissions".into(),
@@ -194,9 +209,50 @@ async fn create_key(
         },
     };
 
-    let expires_at = input
-        .ttl_seconds
-        .map(|s| (unix_now().saturating_add(s)) as i64);
+    let active_count = s3_keys::count_active_for_subject(&state.db, &identity.sub)
+        .await
+        .map_err(ApiError::Internal)?;
+    if active_count >= MAX_S3_KEYS_PER_SUBJECT {
+        return Err(ApiError::Conflict(format!(
+            "maximum of {MAX_S3_KEYS_PER_SUBJECT} active S3 keys per subject reached"
+        )));
+    }
+
+    let now = unix_now();
+    let mut requested_exp: Option<u64> = match input.ttl_seconds {
+        Some(0) => {
+            return Err(ApiError::BadRequest(
+                "ttl_seconds must be greater than zero".into(),
+            ));
+        }
+        Some(ttl) if ttl > MAX_KEY_TTL_SECS => {
+            return Err(ApiError::BadRequest(format!(
+                "ttl_seconds must not exceed {MAX_KEY_TTL_SECS}"
+            )));
+        }
+        Some(ttl) => Some(
+            now.checked_add(ttl)
+                .ok_or_else(|| ApiError::BadRequest("ttl_seconds overflow".into()))?,
+        ),
+        None => None,
+    };
+
+    if let Some(claims) = &identity.claims {
+        if claims.exp <= now {
+            return Err(ApiError::Unauthorized);
+        }
+        requested_exp = Some(match requested_exp {
+            Some(exp) => exp.min(claims.exp),
+            None => claims.exp,
+        });
+    }
+
+    let expires_at = requested_exp
+        .map(|exp| {
+            i64::try_from(exp).map_err(|_| ApiError::BadRequest("ttl_seconds overflow".into()))
+        })
+        .transpose()?;
+
     let access_key_id = generate_access_key_id("SILO");
     let secret_access_key = generate_secret_key();
     let (ct, nonce) =
@@ -214,7 +270,7 @@ async fn create_key(
             kek_version: kek.version(),
             scope: &scope,
             is_ephemeral: false,
-            parent_jti: None,
+            parent_jti: identity.jti(),
             session_token_hash: None,
             expires_at,
         },
@@ -226,7 +282,7 @@ async fn create_key(
         StatusCode::CREATED,
         Json(json!({
             "access_key_id": access_key_id,
-            "secret_access_key": secret_access_key,
+            "secret_access_key": secret_access_key.as_str(),
             "name": name,
             "subject": identity.sub,
             "expires_at": expires_at,
@@ -268,10 +324,15 @@ async fn revoke_key(
         .await
         .map_err(ApiError::Internal)?
         .ok_or_else(|| ApiError::NotFound("S3 key not found".into()))?;
-    if !identity.admin && row.subject != identity.sub {
-        return Err(ApiError::Forbidden(
-            "cannot revoke another user's S3 key".into(),
-        ));
+    if !identity.admin {
+        if row.subject != identity.sub {
+            return Err(ApiError::NotFound("S3 key not found".into()));
+        }
+        if row.scope.admin || !identity.access.subsumes(false, &row.scope.access) {
+            return Err(ApiError::Forbidden(
+                "cannot revoke S3 key with higher privileges".into(),
+            ));
+        }
     }
     s3_keys::revoke(&state.db, &access_key_id)
         .await

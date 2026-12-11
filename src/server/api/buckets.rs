@@ -6,7 +6,13 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::server::{AppState, api::ApiError, auth::Identity, db::buckets, token::S3Permission};
+use crate::server::{
+    AppState,
+    api::ApiError,
+    auth::Identity,
+    db::buckets,
+    token::{S3Permission, SiloAccessExt},
+};
 
 pub const RESERVED_BUCKET_NAMES: &[&str] = &["api", "healthz", "readyz", "metrics", "_silo"];
 
@@ -95,29 +101,23 @@ async fn update_bucket(
             "bucket admin permission required".into(),
         ));
     }
-    if buckets::get(&state.db, &name)
-        .await
-        .map_err(ApiError::Internal)?
-        .is_none()
+    if input.quota_bytes.is_some() {
+        identity.require_admin()?;
+    }
+    if let Some(Some(q)) = input.quota_bytes
+        && q < 0
     {
-        return Err(ApiError::NotFound("bucket not found".into()));
+        return Err(ApiError::BadRequest(
+            "quota_bytes must be non-negative".into(),
+        ));
     }
-    if let Some(public_read) = input.public_read {
-        buckets::set_public_read(&state.db, &name, public_read)
+    if input.public_read.is_some() || input.quota_bytes.is_some() {
+        let existed = buckets::update(&state.db, &name, input.public_read, input.quota_bytes)
             .await
             .map_err(ApiError::Internal)?;
-    }
-    if let Some(quota) = input.quota_bytes {
-        if let Some(q) = quota
-            && q < 0
-        {
-            return Err(ApiError::BadRequest(
-                "quota_bytes must be non-negative".into(),
-            ));
+        if !existed {
+            return Err(ApiError::NotFound("bucket not found".into()));
         }
-        buckets::set_quota(&state.db, &name, quota)
-            .await
-            .map_err(ApiError::Internal)?;
     }
     let updated = buckets::get(&state.db, &name)
         .await

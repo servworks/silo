@@ -34,11 +34,15 @@ impl Kek {
     }
 
     pub fn load_file(path: &Path) -> Result<Self> {
-        let raw = std::fs::read(path)
-            .with_context(|| format!("reading S3 KEK file {}", path.display()))?;
-        let key = parse_kek_bytes(&raw)
-            .with_context(|| format!("parsing S3 KEK file {}", path.display()))?;
-        Ok(Self::from_bytes(1, key))
+        let raw = Zeroizing::new(
+            std::fs::read(path)
+                .with_context(|| format!("reading S3 KEK file {}", path.display()))?,
+        );
+        let key = Zeroizing::new(
+            parse_kek_bytes(&raw)
+                .with_context(|| format!("parsing S3 KEK file {}", path.display()))?,
+        );
+        Ok(Self::from_bytes(1, *key))
     }
 
     pub fn version(&self) -> i32 {
@@ -89,9 +93,9 @@ impl Kek {
 }
 
 pub fn generate_kek_b64() -> String {
-    let mut buf = [0u8; 32];
-    rand::fill(&mut buf);
-    URL_SAFE_NO_PAD.encode(buf)
+    let mut buf = Zeroizing::new([0u8; 32]);
+    rand::fill(&mut *buf);
+    URL_SAFE_NO_PAD.encode(*buf)
 }
 
 pub fn parse_kek_bytes(raw: &[u8]) -> Result<[u8; 32]> {
@@ -108,10 +112,11 @@ pub fn parse_kek_bytes(raw: &[u8]) -> Result<[u8; 32]> {
         .into_iter()
         .flatten()
         {
+            let decoded = Zeroizing::new(decoded);
             if decoded.len() == 32 {
-                return decoded
-                    .try_into()
-                    .map_err(|_| anyhow!("invalid KEK length"));
+                let mut out = [0u8; 32];
+                out.copy_from_slice(&decoded);
+                return Ok(out);
             }
         }
     }

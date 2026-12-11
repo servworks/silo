@@ -3,11 +3,13 @@ CREATE TABLE IF NOT EXISTS tokens (
     name       TEXT NOT NULL DEFAULT '',
     subject    TEXT NOT NULL,
     alg        TEXT NOT NULL DEFAULT '',
+    parent_jti TEXT,
     expires_at INTEGER NOT NULL,
     revoked    INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_tokens_subject ON tokens(subject);
+CREATE INDEX IF NOT EXISTS idx_tokens_parent_jti ON tokens(parent_jti);
 
 CREATE TABLE IF NOT EXISTS ssh_keys (
     id               TEXT PRIMARY KEY,
@@ -16,9 +18,12 @@ CREATE TABLE IF NOT EXISTS ssh_keys (
     fingerprint      TEXT NOT NULL UNIQUE,
     public_key       TEXT NOT NULL,
     permissions_json TEXT NOT NULL,
+    parent_jti       TEXT,
+    expires_at       INTEGER,
     created_at       INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_ssh_keys_subject ON ssh_keys(subject);
+CREATE INDEX IF NOT EXISTS idx_ssh_keys_parent_jti ON ssh_keys(parent_jti);
 
 CREATE TABLE IF NOT EXISTS s3_access_keys (
     access_key_id      TEXT PRIMARY KEY,

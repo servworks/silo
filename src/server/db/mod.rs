@@ -3,13 +3,14 @@ pub mod s3_keys;
 pub mod ssh_keys;
 pub mod tokens;
 
+use std::{str::FromStr, time::Duration};
+
 use anyhow::{Context, Result, bail};
 use sqlx::{
     PgPool, SqlitePool,
     postgres::PgPoolOptions,
-    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
-use std::str::FromStr;
 
 const SQLITE_INIT_SQL: &str = include_str!("../../../migrations/sqlite/0001_init.sql");
 const POSTGRES_INIT_SQL: &str = include_str!("../../../migrations/postgres/0001_init.sql");
@@ -23,13 +24,16 @@ pub enum DbPool {
 impl DbPool {
     pub async fn connect(url: &str) -> Result<Self> {
         if url.starts_with("sqlite:") {
+            let is_memory = url == "sqlite::memory:" || url.contains(":memory:");
             let opts = SqliteConnectOptions::from_str(url)
                 .with_context(|| format!("parsing sqlite URL {url:?}"))?
                 .create_if_missing(true)
                 .journal_mode(SqliteJournalMode::Wal)
+                .synchronous(SqliteSynchronous::Normal)
+                .busy_timeout(Duration::from_secs(10))
                 .foreign_keys(true);
             let pool = SqlitePoolOptions::new()
-                .max_connections(16)
+                .max_connections(if is_memory { 1 } else { 16 })
                 .connect_with(opts)
                 .await
                 .with_context(|| format!("connecting to sqlite database {url:?}"))?;
@@ -61,12 +65,19 @@ impl DbPool {
                 }
             }
             Self::Postgres(pool) => {
+                const MIGRATION_LOCK_KEY: i64 = 0x7369_6c6f_6d69_6772;
+                let mut tx = pool.begin().await?;
+                sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                    .bind(MIGRATION_LOCK_KEY)
+                    .execute(&mut *tx)
+                    .await?;
                 for stmt in POSTGRES_INIT_SQL.split(';') {
                     let trimmed = stmt.trim();
                     if !trimmed.is_empty() {
-                        sqlx::query(trimmed).execute(pool).await?;
+                        sqlx::query(trimmed).execute(&mut *tx).await?;
                     }
                 }
+                tx.commit().await?;
             }
         }
         Ok(())
