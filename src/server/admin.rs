@@ -66,7 +66,7 @@ pub enum TokenAdminCommand {
         create_bucket: bool,
         #[arg(long)]
         admin: bool,
-        #[arg(long, default_value = "30d", value_parser = humantime::parse_duration)]
+        #[arg(long, alias = "validity", default_value = "30d", value_parser = humantime::parse_duration)]
         ttl: Duration,
         #[arg(long, default_value = "admin-cli")]
         name: String,

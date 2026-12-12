@@ -18,7 +18,7 @@ doc = false
 
 [dependencies]
 # Shared Servworks Auth, PQ JWS, Proxy Auth, Flows, PQ TLS & CLI Config
-oath = { git = "https://github.com/servworks/gate.git", tag = "v0.3.0", features = ["full"] }
+oath = { path = "../gate/oath", features = ["full"] }
 
 # RustFS S3 Protocol Gateway (Rings 0 & 1 only; Ring 2 & IAM excluded)
 rustfs-gateway = { git = "https://github.com/rustfs/gateway.git", rev = "99271689c945141a48683028cd2a83f760c4edf5", default-features = false }
@@ -38,7 +38,7 @@ http-body = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "server-graceful"] }
-reqwest = { version = "0.13", default-features = false, features = ["form", "json", "rustls", "stream"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream"] }
 tokio = { version = "1", features = ["full"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tokio-util = { version = "0.7", features = ["io"] }

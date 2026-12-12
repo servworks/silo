@@ -112,6 +112,7 @@ async fn jwks_only_verification_and_signed_revocation_cascade_to_s3_credentials(
                 jwks_url: Some(jwks_url),
                 jwks_refresh_secs: 60,
                 revocations_url: None,
+                revocations_bearer_token_file: None,
                 revocation_webhook_secret_file: Some(webhook_secret_path),
                 issuer: Some(issuer_url),
                 audience: Some("silo".into()),
@@ -525,7 +526,7 @@ async fn lifecycle_worker_reaps_expired_objects_and_uploads_while_keeping_fresh(
     let degraded_json: Value = degraded.json().await.unwrap();
     assert_eq!(degraded_json["status"], "degraded");
     assert_eq!(degraded_json["service"], "silo");
-    assert_eq!(degraded_json["storage"], "error");
+    assert_eq!(degraded_json["checks"]["storage"], "error");
 }
 
 fn backdate_ecstore_upload(

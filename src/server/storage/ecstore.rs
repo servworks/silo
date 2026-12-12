@@ -110,6 +110,8 @@ struct UploadMeta {
     #[serde(default)]
     user_metadata: BTreeMap<String, String>,
     #[serde(default)]
+    tags: BTreeMap<String, String>,
+    #[serde(default)]
     pub aborted_or_completed: bool,
 }
 
@@ -1262,6 +1264,17 @@ impl EcStoreBackend {
                 prior_manifests.push(None);
                 continue;
             }
+            let bdir = Self::bucket_dir(vol, bucket);
+            let bucket_ready = tokio::fs::metadata(&bdir)
+                .await
+                .is_ok_and(|m| m.is_dir())
+                && !tokio::fs::try_exists(bdir.join(BUCKET_DELETED_FILE))
+                    .await
+                    .unwrap_or(false);
+            if !bucket_ready {
+                prior_manifests.push(None);
+                continue;
+            }
             let path = Self::object_dir(vol, bucket, key).join(MANIFEST_FILE);
             let prior = tokio::fs::read(&path).await.ok();
             prior_manifests.push(prior);
@@ -2077,6 +2090,7 @@ impl EcStoreBackend {
                 let _ = tokio::fs::create_dir_all(bdir.join(OBJECTS_DIR)).await;
                 let _ = tokio::fs::create_dir_all(bdir.join(UPLOADS_DIR)).await;
             }
+            self.heal_lifecycle_record(&bucket).await;
             let candidates = self.list_all_manifests_raw(&bucket).await;
             for candidate in candidates {
                 if let Some(tp) = target_prefix
@@ -2572,6 +2586,13 @@ impl Handler<CreateBucket> for EcStoreBackend {
                 "failed to create bucket quorum",
             ));
         }
+        let lc_tombstone = EcLifecycleRecord {
+            updated_nanos: now_nanos(),
+            deleted: true,
+            xml: String::new(),
+            minimum_object_size: None,
+        };
+        let _ = self.write_lifecycle_record(&bucket, &lc_tombstone).await;
         Ok(Resp::new(CreateBucketOutput {
             location: Some(format!("/{bucket}")),
         }))
@@ -2634,6 +2655,13 @@ impl Handler<DeleteBucket> for EcStoreBackend {
             }
         }
 
+        let lc_tombstone_bytes = serde_json::to_vec(&EcLifecycleRecord {
+            updated_nanos: now_nanos(),
+            deleted: true,
+            xml: String::new(),
+            minimum_object_size: None,
+        })
+        .ok();
         let mut tombstoned = 0usize;
         for vol in &self.inner.volumes {
             if !Self::volume_online(vol).await {
@@ -2642,7 +2670,9 @@ impl Handler<DeleteBucket> for EcStoreBackend {
             let bdir = Self::bucket_dir(vol, &bucket);
             let _ = tokio::fs::remove_dir_all(bdir.join(OBJECTS_DIR)).await;
             let _ = tokio::fs::remove_dir_all(bdir.join(UPLOADS_DIR)).await;
-            let _ = tokio::fs::remove_file(bdir.join(LIFECYCLE_FILE)).await;
+            if let Some(ref lc_bytes) = lc_tombstone_bytes {
+                let _ = Self::atomic_write(&bdir.join(LIFECYCLE_FILE), lc_bytes).await;
+            }
             if Self::atomic_write(&bdir.join(BUCKET_DELETED_FILE), b"deleted")
                 .await
                 .is_ok()
@@ -2671,6 +2701,7 @@ impl Handler<PutObject> for EcStoreBackend {
             .content_type
             .unwrap_or_else(|| "application/octet-stream".to_owned());
         let user_metadata: BTreeMap<String, String> = input.metadata.into_iter().collect();
+        let tags = parse_tagging_header(input.tagging.as_deref());
 
         let generation_id = Uuid::now_v7().to_string();
         let mut gen_guard =
@@ -2746,7 +2777,7 @@ impl Handler<PutObject> for EcStoreBackend {
             block_size: BLOCK_SIZE,
             blocks,
             user_metadata,
-            tags: BTreeMap::new(),
+            tags,
         };
 
         let in_flight_pin = gen_guard.take_for_commit();
@@ -3246,6 +3277,7 @@ impl Handler<CreateMultipartUpload> for EcStoreBackend {
                 .unwrap_or_else(|| "application/octet-stream".to_owned()),
             initiated_secs,
             user_metadata: input.metadata.into_iter().collect(),
+            tags: parse_tagging_header(input.tagging.as_deref()),
             aborted_or_completed: false,
         };
         let meta_bytes =
@@ -3622,7 +3654,7 @@ impl Handler<CompleteMultipartUpload> for EcStoreBackend {
             block_size: BLOCK_SIZE,
             blocks,
             user_metadata: meta.user_metadata,
-            tags: BTreeMap::new(),
+            tags: meta.tags,
         };
 
         let in_flight_pin = gen_guard.take_for_commit();
@@ -4056,9 +4088,29 @@ fn normalize_lifecycle_rules(cfg: &mut BucketLifecycleConfiguration) -> Result<(
     Ok(())
 }
 
+fn now_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+fn parse_tagging_header(raw: Option<&str>) -> BTreeMap<String, String> {
+    let mut tags = BTreeMap::new();
+    let Some(header) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return tags;
+    };
+    for (k, v) in url::form_urlencoded::parse(header.as_bytes()) {
+        if !k.is_empty() {
+            tags.insert(k.into_owned(), v.into_owned());
+        }
+    }
+    tags
+}
+
 impl EcStoreBackend {
-    async fn read_lifecycle_record(&self, bucket: &str) -> Option<EcLifecycleRecord> {
-        let mut best: Option<EcLifecycleRecord> = None;
+    async fn read_lifecycle_record_raw(&self, bucket: &str) -> Option<EcLifecycleRecord> {
+        let mut counts: HashMap<(u128, bool, String), (usize, EcLifecycleRecord)> = HashMap::new();
         for vol in &self.inner.volumes {
             let path = Self::bucket_dir(vol, bucket).join(LIFECYCLE_FILE);
             let Ok(bytes) = tokio::fs::read(&path).await else {
@@ -4067,14 +4119,54 @@ impl EcStoreBackend {
             let Ok(rec) = serde_json::from_slice::<EcLifecycleRecord>(&bytes) else {
                 continue;
             };
-            if best
-                .as_ref()
-                .is_none_or(|prev| rec.updated_nanos > prev.updated_nanos)
-            {
-                best = Some(rec);
+            let key = (rec.updated_nanos, rec.deleted, rec.xml.clone());
+            counts
+                .entry(key)
+                .and_modify(|(c, _)| *c += 1)
+                .or_insert((1, rec));
+        }
+        counts
+            .into_values()
+            .filter(|(c, _)| *c >= self.inner.data_shards)
+            .max_by_key(|(_, rec)| rec.updated_nanos)
+            .map(|(_, rec)| rec)
+    }
+
+    async fn read_lifecycle_record(&self, bucket: &str) -> Option<EcLifecycleRecord> {
+        self.read_lifecycle_record_raw(bucket)
+            .await
+            .filter(|r| !r.deleted)
+    }
+
+    async fn heal_lifecycle_record(&self, bucket: &str) {
+        let Some(rec) = self.read_lifecycle_record_raw(bucket).await else {
+            return;
+        };
+        let Ok(bytes) = serde_json::to_vec(&rec) else {
+            return;
+        };
+        for vol in &self.inner.volumes {
+            if !Self::volume_online(vol).await {
+                continue;
+            }
+            let bdir = Self::bucket_dir(vol, bucket);
+            if !tokio::fs::metadata(&bdir).await.is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            let path = bdir.join(LIFECYCLE_FILE);
+            let needs_write = tokio::fs::read(&path)
+                .await
+                .ok()
+                .and_then(|b| serde_json::from_slice::<EcLifecycleRecord>(&b).ok())
+                .is_none_or(|existing| {
+                    existing.updated_nanos != rec.updated_nanos
+                        || existing.deleted != rec.deleted
+                        || existing.xml != rec.xml
+                });
+            if needs_write {
+                let _ = Self::atomic_write(&path, &bytes).await;
             }
         }
-        best.filter(|r| !r.deleted)
     }
 
     async fn write_lifecycle_record(
@@ -4084,23 +4176,39 @@ impl EcStoreBackend {
     ) -> Result<(), HandlerError> {
         let bytes = serde_json::to_vec(record)
             .map_err(|_| HandlerError::internal_error("failed to serialize lifecycle record"))?;
+        let mut prior_records: Vec<Option<Vec<u8>>> =
+            Vec::with_capacity(self.inner.volumes.len());
+        let mut modified_indices: Vec<usize> = Vec::with_capacity(self.inner.volumes.len());
         let mut written = 0usize;
-        for vol in &self.inner.volumes {
+        for (idx, vol) in self.inner.volumes.iter().enumerate() {
             if !Self::volume_online(vol).await {
+                prior_records.push(None);
                 continue;
             }
             let bdir = Self::bucket_dir(vol, bucket);
             if !tokio::fs::metadata(&bdir).await.is_ok_and(|m| m.is_dir()) {
+                prior_records.push(None);
                 continue;
             }
-            if Self::atomic_write(&bdir.join(LIFECYCLE_FILE), &bytes)
-                .await
-                .is_ok()
-            {
+            let path = bdir.join(LIFECYCLE_FILE);
+            prior_records.push(tokio::fs::read(&path).await.ok());
+            if Self::atomic_write(&path, &bytes).await.is_ok() {
                 written += 1;
+                modified_indices.push(idx);
             }
         }
         if written < self.inner.write_quorum {
+            for idx in modified_indices {
+                let path = Self::bucket_dir(&self.inner.volumes[idx], bucket).join(LIFECYCLE_FILE);
+                match &prior_records[idx] {
+                    Some(old) => {
+                        let _ = Self::atomic_write(&path, old).await;
+                    }
+                    None => {
+                        let _ = tokio::fs::remove_file(&path).await;
+                    }
+                }
+            }
             return Err(HandlerError::internal_error(
                 "failed to achieve lifecycle write quorum",
             ));
@@ -4670,6 +4778,7 @@ mod tests {
             content_type: "application/octet-stream".into(),
             initiated_secs: 1700,
             user_metadata: BTreeMap::new(),
+            tags: BTreeMap::new(),
             aborted_or_completed: false,
         };
         let mut tomb = active.clone();

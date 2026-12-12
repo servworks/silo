@@ -147,8 +147,6 @@ let
   siloAdminRunArgs =
     [
       "--quiet"
-      "--pipe"
-      "--pty"
       "--wait"
       "--collect"
       "--service-type=exec"
@@ -170,7 +168,12 @@ let
     ];
 
   siloAdminWrapper = pkgs.writeShellScriptBin "silo-admin" ''
+    io_flag="--pipe"
+    if [ -t 0 ] && [ -t 1 ]; then
+      io_flag="--pty"
+    fi
     exec systemd-run \
+      "$io_flag" \
       ${lib.escapeShellArgs siloAdminRunArgs} \
       "--setenv=SILO_ADMIN_PWD=$PWD" \
       -- \

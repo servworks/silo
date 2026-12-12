@@ -104,6 +104,8 @@ pub struct TokenAuthConfig {
     pub jwks_refresh_secs: u64,
     #[serde(default, alias = "revocations_url")]
     pub revocations_url: Option<String>,
+    #[serde(default, alias = "revocations_bearer_token_file")]
+    pub revocations_bearer_token_file: Option<PathBuf>,
     #[serde(default, alias = "revocation_webhook_secret_file")]
     pub revocation_webhook_secret_file: Option<PathBuf>,
     #[serde(default)]
@@ -128,6 +130,7 @@ impl Default for TokenAuthConfig {
             jwks_url: None,
             jwks_refresh_secs: default_jwks_refresh_secs(),
             revocations_url: None,
+            revocations_bearer_token_file: None,
             revocation_webhook_secret_file: None,
             issuer: None,
             audience: None,
@@ -305,6 +308,10 @@ impl Config {
             ensure!(
                 s3.sts_max_ttl.as_secs() >= 60 && s3.sts_max_ttl.as_secs() <= 7 * 86400,
                 "auth.s3.sts-max-ttl must be between 60s and 7d"
+            );
+            ensure!(
+                !s3.allow_sigv2,
+                "auth.s3.allow-sigv2 = true is unsupported; Silo enforces SigV4 only"
             );
             ensure!(
                 s3.sts_default_ttl.as_secs() >= 60,

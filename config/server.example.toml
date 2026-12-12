@@ -50,6 +50,7 @@ mldsa65-pubkey-file = "/etc/silo/token-mldsa65.pub"
 # jwks-url = "https://auth.servworks.dev/.well-known/servworks-pq-jwks.json"
 # jwks-refresh-secs = 300
 # revocations-url = "https://auth.servworks.dev/api/v1/revocations"
+# revocations-bearer-token-file = "/run/credentials/silo.service/revocations-token"
 # revocation-webhook-secret-file = "/run/credentials/silo.service/revocation-webhook-secret"
 issuer = "https://auth.servworks.dev/"
 audience = "silo"

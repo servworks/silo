@@ -332,11 +332,12 @@ fn spawn_background_tasks(
             let db = state.db.clone();
             let cursor_path = revocation_cursor_path(&state.config.database.url);
             let poller_handle = oath::revocation::spawn_revocation_poller_with_cursor(
-                oath::revocation::RevocationPollerConfig {
-                    url: rev_url.to_owned(),
-                    bearer_token: None,
-                    interval: REVOCATIONS_POLL_INTERVAL,
-                },
+                oath::revocation::RevocationPollerConfig::new(
+                    rev_url.to_owned(),
+                    None,
+                    token_cfg.revocations_bearer_token_file.clone(),
+                    REVOCATIONS_POLL_INTERVAL,
+                ),
                 cursor_path,
                 move |entries| {
                     let db = db.clone();

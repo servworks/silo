@@ -2251,9 +2251,9 @@ dependencies = [
 
 [[package]]
 name = "oath"
-version = "0.3.0"
-source = "git+https://github.com/servworks/gate.git?tag=v0.3.0#fa43ad389b2e5b1fcc036eef173cf788e4887a20"
+version = "0.4.0"
 dependencies = [
+ "aes-gcm",
  "anyhow",
  "base64 0.23.1",
  "fips204",
@@ -2277,6 +2277,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "toml",
+ "tracing",
  "url",
  "uuid",
  "zeroize",
@@ -2819,7 +2820,6 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
- "serde_urlencoded",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",

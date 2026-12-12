@@ -340,7 +340,15 @@ async fn upload_last_activity(
     latest
 }
 
+static FS_UPLOAD_GC_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+
+fn upload_gc_lock() -> &'static tokio::sync::Mutex<()> {
+    FS_UPLOAD_GC_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 pub async fn gc_expired_uploads(root: &Path, max_age: Duration) -> u64 {
+    let _gc_guard = upload_gc_lock().lock().await;
     let now = SystemTime::now();
     let mut reaped = 0u64;
     let Ok(mut buckets) = tokio::fs::read_dir(root).await else {
@@ -494,6 +502,7 @@ pub async fn run_lifecycle_pass(root: &Path, inner: &FsBackend) -> Result<Lifecy
         .expire_lifecycle_once()
         .await
         .map_err(|e| anyhow::anyhow!("fs lifecycle expiration failed: {e}"))?;
+    let _gc_guard = upload_gc_lock().lock().await;
     let aborted = abort_lifecycle_expired_uploads(root).await;
     Ok(LifecycleReport {
         expired_objects: u64::try_from(expired).unwrap_or(u64::MAX),

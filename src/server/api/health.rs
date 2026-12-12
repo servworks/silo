@@ -1,10 +1,13 @@
+use std::collections::BTreeMap;
+
 use axum::{
     Json, Router,
     extract::State,
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::IntoResponse,
     routing::get,
 };
+use oath::observability::{ReadyzResponse, is_direct_loopback};
 use serde_json::json;
 
 use crate::server::{
@@ -44,37 +47,28 @@ async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
     if !storage_ok {
         tracing::error!("readyz storage health check failed");
     }
-    if db_ok && storage_ok {
-        (
-            StatusCode::OK,
-            Json(json!({
-                "status": "ready",
-                "service": "silo",
-                "version": env!("CARGO_PKG_VERSION"),
-                "database": "ok",
-                "storage": "ok",
-            })),
-        )
+    let mut checks = BTreeMap::new();
+    checks.insert("database".into(), if db_ok { "ok" } else { "error" }.into());
+    checks.insert(
+        "storage".into(),
+        if storage_ok { "ok" } else { "error" }.into(),
+    );
+    let (ready, payload) = ReadyzResponse::new("silo", env!("CARGO_PKG_VERSION"), checks);
+    let status = if ready {
+        StatusCode::OK
     } else {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "status": "degraded",
-                "service": "silo",
-                "version": env!("CARGO_PKG_VERSION"),
-                "database": if db_ok { "ok" } else { "error" },
-                "storage": if storage_ok { "ok" } else { "error" },
-            })),
-        )
-    }
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, Json(payload))
 }
 
 async fn metrics(
     State(state): State<AppState>,
+    headers: HeaderMap,
     ClientIp(peer_ip): ClientIp,
     identity: Identity,
 ) -> Result<impl IntoResponse, ApiError> {
-    if !peer_ip.to_canonical().is_loopback() {
+    if !is_direct_loopback(Some(peer_ip), &headers) {
         identity.require_admin()?;
     }
     let s3_requests = state.metrics.s3_requests_total();
