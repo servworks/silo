@@ -9,14 +9,18 @@ pub mod serve;
 pub mod storage;
 pub mod token;
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
 };
 
 use anyhow::Result;
 use ipnet::IpNet;
 use rustfs_gateway::S3Service;
+use zeroize::Zeroizing;
 
 use crate::server::{
     auth::flows::AuthFlows,
@@ -65,6 +69,7 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub db: DbPool,
     pub token_verifier: Option<TokenVerifier>,
+    pub revocation_webhook_secret: Option<Arc<Zeroizing<Vec<u8>>>>,
     pub trusted_proxy_nets: Arc<Vec<IpNet>>,
     pub proxy_auth: Option<LoadedProxyAuth>,
     pub s3_kek: Option<Kek>,
@@ -78,6 +83,24 @@ impl AppState {
     pub async fn initialize(config: Config) -> Result<Self> {
         config.validate()?;
         let token_verifier = config.load_token_verifier()?;
+        if let Some(ref verifier) = token_verifier
+            && let Some(jwks_url) = config
+                .auth
+                .token
+                .as_ref()
+                .and_then(|t| t.jwks_url.as_deref())
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+            && let Ok(client) = oath::client::build_http_client(Duration::from_secs(10))
+        {
+            match verifier.refresh_jwks(&client, jwks_url).await {
+                Ok(count) => tracing::info!(jwks_url, keys = count, "loaded initial PQ JWKS keys"),
+                Err(err) => {
+                    tracing::warn!(jwks_url, error = %err, "initial PQ JWKS refresh failed; will retry in background")
+                }
+            }
+        }
+        let revocation_webhook_secret = config.load_revocation_webhook_secret()?.map(Arc::new);
         let proxy_auth = config.load_proxy_auth()?;
         let trusted_proxy_nets = proxy_auth
             .as_ref()
@@ -98,6 +121,7 @@ impl AppState {
             config: Arc::new(config),
             db,
             token_verifier,
+            revocation_webhook_secret,
             trusted_proxy_nets: Arc::new(trusted_proxy_nets),
             proxy_auth,
             s3_kek,

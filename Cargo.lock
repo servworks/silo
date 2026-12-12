@@ -2252,7 +2252,6 @@ dependencies = [
 [[package]]
 name = "oath"
 version = "0.2.0"
-source = "git+https://github.com/servworks/gate.git?tag=v0.2.0#16f3512f23bc88891c1c1653894f047bdb5bda1e"
 dependencies = [
  "anyhow",
  "base64 0.23.1",

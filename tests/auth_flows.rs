@@ -32,6 +32,7 @@ async fn spawn_auth_server(dir: &Path) -> (SocketAddr, AppState) {
         region: "us-east-1".into(),
         s3_domain: None,
         allowed_hosts: vec![],
+        lifecycle_interval: None,
         tls: None,
         database: DatabaseConfig {
             url: format!("sqlite://{}?mode=rwc", dir.join("silo.db").display()),
@@ -48,6 +49,7 @@ async fn spawn_auth_server(dir: &Path) -> (SocketAddr, AppState) {
                 issuer: Some("https://auth.servworks.dev/".into()),
                 audience: Some("silo".into()),
                 require_registered_jti: false,
+                ..TokenAuthConfig::default()
             }),
             proxy: Some(ProxyAuthConfig {
                 trusted_proxies: vec!["127.0.0.1".into()],

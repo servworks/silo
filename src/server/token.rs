@@ -5,14 +5,14 @@ use fips204::{
     ml_dsa_65::{PrivateKey, PublicKey},
     traits::{SerDes, Signer},
 };
-use glob::{MatchOptions, Pattern};
+use glob::Pattern;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 pub use oath::claims::{
     Audience, SERVWORKS_CLAIMS_KEY as SERVWORKS_CLAIM_NAMESPACE, ServworksClaims, SiloAccess,
     SiloBucketPermissions as BucketPermissions, SiloPermission,
-    SiloPrefixPermissions as PrefixPermissions,
+    SiloPrefixPermissions as PrefixPermissions, glob_matches, glob_matches_literal_slash,
 };
 pub use oath::token::{
     TokenAlg, generate_hs512_key_b64,
@@ -27,6 +27,18 @@ pub enum S3Permission {
     Delete,
     BucketAdmin,
     CreateBucket,
+}
+
+impl From<S3Permission> for SiloPermission {
+    fn from(perm: S3Permission) -> Self {
+        match perm {
+            S3Permission::Read => Self::Read,
+            S3Permission::Write => Self::Write,
+            S3Permission::Delete => Self::Delete,
+            S3Permission::BucketAdmin => Self::Admin,
+            S3Permission::CreateBucket => Self::CreateBucket,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -101,17 +113,12 @@ impl PrefixPermissionsExt for PrefixPermissions {
     }
 }
 
-fn glob_matches(pattern: &str, value: &str, literal_slash: bool) -> bool {
-    Pattern::new(pattern).is_ok_and(|p| {
-        p.matches_with(
-            value,
-            MatchOptions {
-                case_sensitive: true,
-                require_literal_separator: literal_slash,
-                require_literal_leading_dot: false,
-            },
-        )
-    })
+fn match_glob(pattern: &str, value: &str, literal_slash: bool) -> bool {
+    if literal_slash {
+        glob_matches_literal_slash(pattern, value)
+    } else {
+        glob_matches(pattern, value)
+    }
 }
 
 const MAX_ACCESS_PATTERNS: usize = 128;
@@ -192,7 +199,7 @@ impl SiloAccessExt for SiloAccess {
     fn bucket_permissions(&self, bucket: &str) -> BucketPermissions {
         let mut merged = BucketPermissions::default();
         for (pattern, perms) in &self.buckets {
-            if glob_matches(pattern, bucket, true) {
+            if glob_matches_literal_slash(pattern, bucket) {
                 merged.merge_or(perms);
             }
         }
@@ -203,8 +210,8 @@ impl SiloAccessExt for SiloAccess {
         let mut merged = PrefixPermissions::default();
         for (pattern, perms) in &self.prefixes {
             if let Some((bucket_pat, key_pat)) = pattern.split_once('/')
-                && glob_matches(bucket_pat, bucket, true)
-                && glob_matches(key_pat, key, false)
+                && glob_matches_literal_slash(bucket_pat, bucket)
+                && glob_matches(key_pat, key)
             {
                 merged.merge_or(perms);
             }
@@ -213,39 +220,22 @@ impl SiloAccessExt for SiloAccess {
     }
 
     fn allows_s3(&self, admin: bool, bucket: &str, key: Option<&str>, perm: S3Permission) -> bool {
-        if admin {
+        let oath_perm = SiloPermission::from(perm);
+        if self.allows(admin, bucket, None, oath_perm) {
             return true;
         }
-        let bp = self.bucket_permissions(bucket);
-        match perm {
-            S3Permission::CreateBucket => self.create_bucket || bp.admin,
-            S3Permission::BucketAdmin => bp.admin,
-            S3Permission::Read => {
-                if bp.effective_read() {
-                    return true;
-                }
-                if let Some(k) = key {
-                    return self.prefix_permissions(bucket, k).read;
-                }
-                self.has_prefix_grant_in_bucket(bucket, |p| p.read)
+        match key {
+            Some(k) => {
+                self.allows(admin, bucket, Some(k), oath_perm)
+                    && match perm {
+                        S3Permission::Read => self.prefix_permissions(bucket, k).read,
+                        S3Permission::Write => self.prefix_permissions(bucket, k).write,
+                        S3Permission::Delete => self.prefix_permissions(bucket, k).delete,
+                        S3Permission::BucketAdmin | S3Permission::CreateBucket => false,
+                    }
             }
-            S3Permission::Write => {
-                if bp.effective_write() {
-                    return true;
-                }
-                if let Some(k) = key {
-                    return self.prefix_permissions(bucket, k).write;
-                }
-                false
-            }
-            S3Permission::Delete => {
-                if bp.effective_delete() {
-                    return true;
-                }
-                if let Some(k) = key {
-                    return self.prefix_permissions(bucket, k).delete;
-                }
-                false
+            None => {
+                perm == S3Permission::Read && self.has_prefix_grant_in_bucket(bucket, |p| p.read)
             }
         }
     }
@@ -270,7 +260,7 @@ impl SiloAccessExt for SiloAccess {
                 continue;
             }
             if let Some((bucket_pat, _)) = pattern.split_once('/')
-                && glob_matches(bucket_pat, bucket, true)
+                && glob_matches_literal_slash(bucket_pat, bucket)
             {
                 return true;
             }
@@ -287,7 +277,7 @@ impl SiloAccessExt for SiloAccess {
                 continue;
             }
             if let Some((bucket_pat, key_pat)) = pattern.split_once('/')
-                && glob_matches(bucket_pat, bucket, true)
+                && glob_matches_literal_slash(bucket_pat, bucket)
                 && glob_can_match_prefix(key_pat, common_prefix)
             {
                 return true;
@@ -366,7 +356,7 @@ fn pattern_covers(holder: &str, requested: &str, literal_slash: bool) -> bool {
     {
         return !literal_slash || !requested[prefix.len()..].contains('/');
     }
-    !requested.contains(['*', '?', '[']) && glob_matches(holder, requested, literal_slash)
+    !requested.contains(['*', '?', '[']) && match_glob(holder, requested, literal_slash)
 }
 
 enum GlobAtom {
@@ -520,6 +510,18 @@ impl TokenVerifier {
 
     pub fn inner(&self) -> &oath::token::TokenVerifier {
         &self.inner
+    }
+
+    pub async fn refresh_jwks(&self, client: &reqwest::Client, jwks_url: &str) -> Result<usize> {
+        self.inner.refresh_jwks(client, jwks_url).await
+    }
+
+    pub fn spawn_jwks_refresher(
+        &self,
+        jwks_url: String,
+        interval: Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        self.inner.spawn_jwks_refresher(jwks_url, interval)
     }
 
     pub fn has_any_verifier(&self) -> bool {

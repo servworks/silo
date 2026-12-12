@@ -2,14 +2,18 @@ use std::time::Duration;
 
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderName, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
-use oath::flows::{
-    MAX_SSH_KEY_RAW_LEN, MAX_SSH_SIG_RAW_LEN, parse_and_validate_ssh_pubkey, validate_login_state,
-    verify_ssh_signature,
+use oath::{
+    flows::{
+        MAX_SSH_KEY_RAW_LEN, MAX_SSH_SIG_RAW_LEN, parse_and_validate_ssh_pubkey,
+        validate_login_state, verify_ssh_signature,
+    },
+    token::{REVOCATION_SIGNATURE_HEADER, RevocationWebhookPayload, verify_revocation_webhook},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -23,8 +27,10 @@ use crate::server::{
         keys::{MAX_KEY_TTL_SECS, mint_ephemeral_s3_credentials},
     },
     auth::{
-        AuthMethod, ClientIp, Identity,
+        AuthMethod, ClientIp, Identity, authenticate_bearer,
         flows::{NewCliCode, SSH_LOGIN_NAMESPACE},
+        parse_bearer_header,
+        proxy::get_single_header,
     },
     db::{
         ssh_keys::{self, StoredScope},
@@ -50,6 +56,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/auth/ssh/challenge", post(ssh_challenge))
         .route("/api/v1/auth/ssh/verify", post(ssh_verify))
         .route("/api/v1/auth/s3-credentials", post(s3_credentials))
+        .route("/api/v1/internal/revocations", post(receive_revocation))
 }
 
 async fn whoami(identity: Identity) -> Result<Json<Value>, ApiError> {
@@ -598,4 +605,52 @@ async fn s3_credentials(
         "expires_at": minted.expires_at,
         "region": state.config.region,
     })))
+}
+
+async fn receive_revocation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let sig_header = get_single_header(
+        &headers,
+        HeaderName::from_static(REVOCATION_SIGNATURE_HEADER),
+    )
+    .map_err(|_| ApiError::Unauthorized)?;
+    if let Some(sig) = sig_header {
+        let secret = state
+            .revocation_webhook_secret
+            .as_deref()
+            .ok_or(ApiError::Unauthorized)?;
+        if !verify_revocation_webhook(secret.as_slice(), &body, sig) {
+            return Err(ApiError::Unauthorized);
+        }
+    } else {
+        let raw_tok = parse_bearer_header(&headers)
+            .ok_or(ApiError::Unauthorized)?
+            .map_err(|()| ApiError::Unauthorized)?;
+        let identity = authenticate_bearer(&state, raw_tok).await?;
+        identity.require_admin()?;
+    }
+
+    let payload: RevocationWebhookPayload = serde_json::from_slice(&body)
+        .map_err(|e| ApiError::BadRequest(format!("invalid revocation payload: {e}")))?;
+    let jti = payload.jti.trim();
+    if jti.is_empty() || jti.len() > 256 || jti.bytes().any(|b| b.is_ascii_control()) {
+        return Err(ApiError::BadRequest(
+            "revocation jti must be 1..=256 non-control bytes".into(),
+        ));
+    }
+    if !payload.revoked {
+        return Ok(Json(json!({ "status": "ignored", "jti": jti })));
+    }
+    tokens::revoke_with_metadata(
+        &state.db,
+        jti,
+        payload.subject.as_deref(),
+        payload.expires_at,
+    )
+    .await
+    .map_err(ApiError::Internal)?;
+    Ok(Json(json!({ "status": "revoked", "jti": jti })))
 }

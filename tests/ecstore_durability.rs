@@ -56,6 +56,7 @@ async fn spawn_ecstore_cluster_with_disks(disk_count: usize, erasure_parity: usi
         region: "us-east-1".into(),
         s3_domain: None,
         allowed_hosts: vec![],
+        lifecycle_interval: None,
         tls: None,
         database: DatabaseConfig {
             url: format!("sqlite://{}?mode=rwc", dir.path().join("silo.db").display()),
@@ -74,6 +75,7 @@ async fn spawn_ecstore_cluster_with_disks(disk_count: usize, erasure_parity: usi
                 issuer: Some("https://auth.servworks.dev/".into()),
                 audience: Some("silo".into()),
                 require_registered_jti: false,
+                ..TokenAuthConfig::default()
             }),
             proxy: None,
             s3: Some(S3AuthConfig {

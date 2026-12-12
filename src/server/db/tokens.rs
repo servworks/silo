@@ -127,16 +127,31 @@ pub async fn check_jti(db: &DbPool, jti: &str) -> Result<JtiStatus> {
 /// Revokes a token by jti, inserting a tombstone row if minted externally,
 /// and cascades revocation to derived tokens, S3 keys, and SSH keys.
 pub async fn revoke(db: &DbPool, jti: &str) -> Result<()> {
+    revoke_with_metadata(db, jti, None, None).await
+}
+
+/// Revokes a token by jti with optional tombstone metadata (`subject`, `expires_at`),
+/// and cascades revocation to derived tokens, S3 keys, and SSH keys.
+pub async fn revoke_with_metadata(
+    db: &DbPool,
+    jti: &str,
+    subject: Option<&str>,
+    expires_at: Option<i64>,
+) -> Result<()> {
     let now = i64::try_from(unix_now()).unwrap_or(i64::MAX);
+    let sub = subject.unwrap_or("");
+    let exp = expires_at.unwrap_or(0);
     match db {
         DbPool::Sqlite(pool) => {
             let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
             sqlx::query(
                 "INSERT INTO tokens (jti, name, subject, alg, expires_at, revoked, created_at)
-                 VALUES (?1, 'revoked-tombstone', '', '', 0, 1, ?2)
+                 VALUES (?1, 'revoked-tombstone', ?2, '', ?3, 1, ?4)
                  ON CONFLICT(jti) DO UPDATE SET revoked = 1",
             )
             .bind(jti)
+            .bind(sub)
+            .bind(exp)
             .bind(now)
             .execute(&mut *tx)
             .await?;
@@ -188,10 +203,12 @@ pub async fn revoke(db: &DbPool, jti: &str) -> Result<()> {
             let mut tx = pool.begin().await?;
             sqlx::query(
                 "INSERT INTO tokens (jti, name, subject, alg, expires_at, revoked, created_at)
-                 VALUES ($1, 'revoked-tombstone', '', '', 0, TRUE, $2)
+                 VALUES ($1, 'revoked-tombstone', $2, '', $3, TRUE, $4)
                  ON CONFLICT(jti) DO UPDATE SET revoked = TRUE",
             )
             .bind(jti)
+            .bind(sub)
+            .bind(exp)
             .bind(now)
             .execute(&mut *tx)
             .await?;

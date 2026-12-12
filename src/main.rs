@@ -140,14 +140,8 @@ async fn main() -> Result<()> {
         return gen_completions(env::args().nth(2));
     }
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .with_writer(std::io::stderr)
-        .init();
-
     let cli = Cli::parse();
+    init_tracing(matches!(cli.command, Command::Serve(_)));
     match cli.command {
         Command::Serve(args) => serve::run(cli.config, args).await,
         Command::Admin { command } => admin::run(cli.config, command).await,
@@ -229,6 +223,24 @@ async fn main() -> Result<()> {
             let api = client::resolve_client(cli.config, cli.server)?;
             client::s3_ops::run_bucket(&api, command).await
         }
+    }
+}
+
+fn init_tracing(is_serve: bool) {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let json_format = is_serve
+        && env::var("SILO_LOG_FORMAT").is_ok_and(|v| v.trim().eq_ignore_ascii_case("json"));
+    if json_format {
+        tracing_subscriber::fmt()
+            .json()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .init();
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .init();
     }
 }
 

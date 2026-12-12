@@ -1,14 +1,19 @@
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, SystemTime},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result};
 use rustfs_gateway::{BucketName, ObjectKey, ServiceBuilder, UploadIdClaim, resolve_upload_async};
 use rustfs_gateway_fs::FsBackend;
-use rustfs_gateway_types::RecordedUpload;
+use rustfs_gateway_types::{
+    RecordedUpload,
+    persistence::{PersistedLifecycleRule, parse_lifecycle},
+};
 use sha2::{Digest, Sha256};
+
+use crate::server::storage::LifecycleReport;
 
 pub fn open_fs_backend(path: &Path, region: &str) -> Result<Arc<FsBackend>> {
     let backend = FsBackend::open(path)
@@ -381,6 +386,146 @@ pub async fn gc_expired_uploads(root: &Path, max_age: Duration) -> u64 {
         }
     }
     reaped
+}
+
+fn lifecycle_rule_prefix(rule: &PersistedLifecycleRule) -> Option<&str> {
+    rule.prefix.as_deref().or_else(|| {
+        rule.filter.as_ref().and_then(|f| {
+            f.prefix
+                .as_deref()
+                .or_else(|| f.and.as_ref().and_then(|a| a.prefix.as_deref()))
+        })
+    })
+}
+
+async fn read_bucket_abort_rules(bdir: &Path) -> Vec<(Option<String>, i64)> {
+    let lc_path = bdir.join("lifecycle");
+    let Ok(meta) = tokio::fs::symlink_metadata(&lc_path).await else {
+        return Vec::new();
+    };
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Vec::new();
+    }
+    let Ok(bytes) = tokio::fs::read(&lc_path).await else {
+        return Vec::new();
+    };
+    let Some(rest) = bytes.strip_prefix(b"FSLC1\n") else {
+        return Vec::new();
+    };
+    let Some(nl) = rest.iter().position(|&b| b == b'\n') else {
+        return Vec::new();
+    };
+    let Ok(cfg) = parse_lifecycle(&rest[nl + 1..]) else {
+        return Vec::new();
+    };
+    cfg.rules
+        .iter()
+        .filter(|r| r.enabled())
+        .filter_map(|r| {
+            let days = r
+                .abort_incomplete_multipart_upload
+                .as_ref()
+                .and_then(|a| a.days_after_initiation)
+                .filter(|&d| d > 0)?;
+            let prefix = lifecycle_rule_prefix(r)
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned);
+            Some((prefix, i64::from(days)))
+        })
+        .collect()
+}
+
+async fn parse_upload_key_and_initiated(
+    upload_dir: &Path,
+    dir_meta: &std::fs::Metadata,
+) -> Option<(String, i64)> {
+    let rec_path = upload_dir.join("record");
+    let rec_meta = tokio::fs::symlink_metadata(&rec_path).await.ok()?;
+    if !rec_meta.is_file() || rec_meta.file_type().is_symlink() {
+        return None;
+    }
+    let raw = tokio::fs::read_to_string(&rec_path).await.ok()?;
+    let mut lines = raw.lines();
+    let _bucket_hex = lines.next()?;
+    let key_hex = lines.next()?;
+    let key = String::from_utf8(hex::decode(key_hex).ok()?).ok()?;
+    let _upload_id = lines.next();
+    let initiated = lines
+        .next()
+        .and_then(|s| s.parse::<i64>().ok())
+        .or_else(|| {
+            dir_meta
+                .modified()
+                .ok()
+                .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+                .and_then(|d| i64::try_from(d.as_secs()).ok())
+        })?;
+    Some((key, initiated))
+}
+
+async fn abort_lifecycle_expired_uploads(root: &Path) -> u64 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0);
+    let mut aborted = 0u64;
+    let Ok(mut buckets) = tokio::fs::read_dir(root).await else {
+        return 0;
+    };
+    while let Ok(Some(bucket_entry)) = buckets.next_entry().await {
+        let bname = bucket_entry.file_name();
+        let Some(bs) = bname.to_str() else { continue };
+        if !bs.starts_with("b-") {
+            continue;
+        }
+        let bdir = bucket_entry.path();
+        let rules = read_bucket_abort_rules(&bdir).await;
+        if rules.is_empty() {
+            continue;
+        }
+        let Ok(mut uploads) = tokio::fs::read_dir(bdir.join("uploads")).await else {
+            continue;
+        };
+        while let Ok(Some(entry)) = uploads.next_entry().await {
+            let uname = entry.file_name();
+            let Some(us) = uname.to_str() else { continue };
+            if !us.starts_with("u-") {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = tokio::fs::symlink_metadata(&path).await else {
+                continue;
+            };
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                continue;
+            }
+            let Some((key, initiated)) = parse_upload_key_and_initiated(&path, &meta).await else {
+                continue;
+            };
+            let age = now.saturating_sub(initiated);
+            let should_abort = rules.iter().any(|(prefix, days)| {
+                prefix.as_deref().is_none_or(|p| key.starts_with(p))
+                    && age >= days.saturating_mul(86_400)
+            });
+            if should_abort && tokio::fs::remove_dir_all(&path).await.is_ok() {
+                aborted = aborted.saturating_add(1);
+            }
+        }
+    }
+    aborted
+}
+
+pub async fn run_lifecycle_pass(root: &Path, inner: &FsBackend) -> Result<LifecycleReport> {
+    let expired = inner
+        .expire_lifecycle_once()
+        .await
+        .map_err(|e| anyhow::anyhow!("fs lifecycle expiration failed: {e}"))?;
+    let aborted = abort_lifecycle_expired_uploads(root).await;
+    Ok(LifecycleReport {
+        expired_objects: u64::try_from(expired).unwrap_or(u64::MAX),
+        aborted_uploads: aborted,
+    })
 }
 
 pub async fn multipart_parts_size_bytes(

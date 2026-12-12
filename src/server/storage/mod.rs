@@ -14,6 +14,12 @@ use serde::Serialize;
 
 use crate::server::config::StorageConfig;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct LifecycleReport {
+    pub expired_objects: u64,
+    pub aborted_uploads: u64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct HealReport {
     pub backend: String,
@@ -177,6 +183,13 @@ impl StorageBackend {
         match self {
             Self::Fs { path, .. } => fs::gc_expired_uploads(path, max_age).await,
             Self::EcStore(inner) => inner.gc_expired_uploads(max_age).await,
+        }
+    }
+
+    pub async fn run_lifecycle_pass(&self) -> Result<LifecycleReport> {
+        match self {
+            Self::Fs { path, inner } => fs::run_lifecycle_pass(path, inner).await,
+            Self::EcStore(_) => Ok(LifecycleReport::default()),
         }
     }
 

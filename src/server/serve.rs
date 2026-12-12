@@ -34,6 +34,7 @@ use crate::server::{
     config::{Config, StorageConfig, resolve_credential_path},
     db::{s3_keys, tokens},
     s3,
+    storage::LifecycleReport,
 };
 
 const MAX_CONCURRENT_CONNECTIONS: usize = 4096;
@@ -44,6 +45,8 @@ const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(15);
 const GRACEFUL_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(3600);
+const LIFECYCLE_INTERVAL: Duration = Duration::from_secs(3600);
+const REVOCATIONS_POLL_INTERVAL: Duration = Duration::from_secs(30);
 const EXPIRED_UPLOAD_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -267,11 +270,85 @@ pub fn build_control_only_router(state: AppState) -> Router {
         .with_state(state)
 }
 
+pub async fn run_lifecycle_pass(state: &AppState) -> Result<LifecycleReport> {
+    let report = state.storage.run_lifecycle_pass().await?;
+    if report.expired_objects > 0 || report.aborted_uploads > 0 {
+        tracing::info!(
+            expired_objects = report.expired_objects,
+            aborted_uploads = report.aborted_uploads,
+            "S3 lifecycle expiration pass completed"
+        );
+    }
+    Ok(report)
+}
+
 fn spawn_background_tasks(
     state: &AppState,
     shutdown_rx: &watch::Receiver<bool>,
 ) -> Vec<tokio::task::JoinHandle<()>> {
     let mut handles = Vec::new();
+
+    if let Some(ref token_cfg) = state.config.auth.token {
+        if let Some(ref verifier) = state.token_verifier
+            && let Some(jwks_url) = token_cfg
+                .jwks_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+        {
+            let jwks_handle = verifier.spawn_jwks_refresher(
+                jwks_url.to_owned(),
+                Duration::from_secs(token_cfg.jwks_refresh_secs),
+            );
+            let mut rx = shutdown_rx.clone();
+            handles.push(tokio::spawn(async move {
+                let _ = rx.changed().await;
+                jwks_handle.abort();
+                let _ = jwks_handle.await;
+            }));
+        }
+
+        if let Some(rev_url) = token_cfg
+            .revocations_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        {
+            let db = state.db.clone();
+            let poller_handle = oath::revocation::spawn_revocation_poller(
+                oath::revocation::RevocationPollerConfig {
+                    url: rev_url.to_owned(),
+                    bearer_token: None,
+                    interval: REVOCATIONS_POLL_INTERVAL,
+                },
+                move |entries| {
+                    let db = db.clone();
+                    async move {
+                        for entry in entries {
+                            let jti = entry.jti.trim();
+                            if jti.is_empty() {
+                                continue;
+                            }
+                            tokens::revoke_with_metadata(
+                                &db,
+                                jti,
+                                (!entry.subject.is_empty()).then_some(entry.subject.as_str()),
+                                (entry.expires_at > 0).then_some(entry.expires_at),
+                            )
+                            .await?;
+                        }
+                        Ok(())
+                    }
+                },
+            );
+            let mut rx = shutdown_rx.clone();
+            handles.push(tokio::spawn(async move {
+                let _ = rx.changed().await;
+                poller_handle.abort();
+                let _ = poller_handle.await;
+            }));
+        }
+    }
 
     if let StorageConfig::Ecstore {
         heal_interval: Some(interval_dur),
@@ -299,6 +376,30 @@ fn spawn_background_tasks(
                                 "periodic ecstore heal completed"
                             ),
                             Err(err) => tracing::error!(error = %err, "periodic ecstore heal failed"),
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
+    let lifecycle_interval = state
+        .config
+        .lifecycle_interval
+        .unwrap_or(LIFECYCLE_INTERVAL);
+    if !lifecycle_interval.is_zero() {
+        let lifecycle_state = state.clone();
+        let mut rx = shutdown_rx.clone();
+        handles.push(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(lifecycle_interval);
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = rx.changed() => break,
+                    _ = ticker.tick() => {
+                        if let Err(err) = run_lifecycle_pass(&lifecycle_state).await {
+                            tracing::warn!(error = %err, "periodic S3 lifecycle expiration pass failed");
                         }
                     }
                 }

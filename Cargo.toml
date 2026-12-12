@@ -18,7 +18,7 @@ doc = false
 
 [dependencies]
 # Shared Servworks Auth, PQ JWS, Proxy Auth, Flows, PQ TLS & CLI Config
-oath = { git = "https://github.com/servworks/gate.git", tag = "v0.2.0", features = ["full"] }
+oath = { path = "../gate/oath", features = ["full"] }
 
 # RustFS S3 Protocol Gateway (Rings 0 & 1 only; Ring 2 & IAM excluded)
 rustfs-gateway = { git = "https://github.com/rustfs/gateway.git", rev = "99271689c945141a48683028cd2a83f760c4edf5", default-features = false }

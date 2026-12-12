@@ -37,6 +37,7 @@ async fn spawn_s3_server(dir: &Path, storage: StorageConfig) -> (SocketAddr, App
         region: "us-east-1".into(),
         s3_domain: None,
         allowed_hosts: vec![],
+        lifecycle_interval: None,
         tls: None,
         database: DatabaseConfig {
             url: format!("sqlite://{}?mode=rwc", dir.join("silo.db").display()),
@@ -51,6 +52,7 @@ async fn spawn_s3_server(dir: &Path, storage: StorageConfig) -> (SocketAddr, App
                 issuer: Some("https://auth.servworks.dev/".into()),
                 audience: Some("silo".into()),
                 require_registered_jti: false,
+                ..TokenAuthConfig::default()
             }),
             proxy: None,
             s3: Some(S3AuthConfig {

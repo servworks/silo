@@ -3,7 +3,9 @@ use std::{io::IsTerminal, path::PathBuf};
 use anyhow::{Result, ensure};
 use url::Url;
 
-pub use oath::client::{ClientApp, ClientConfig, ServerProfile, validate_server_url};
+pub use oath::client::{
+    ClientApp, ClientConfig, OathSessionStore, ServerProfile, validate_server_url,
+};
 
 pub const APP: ClientApp = ClientApp::new("silo", "SILO");
 
@@ -45,6 +47,7 @@ pub fn new_server_profile(
         url,
         token,
         token_file: None,
+        issuer: None,
         insecure_http,
     })
 }
@@ -63,7 +66,9 @@ pub fn resolve_token(profile: &ServerProfile) -> Result<Option<String>> {
 pub fn resolve_profile(cfg: &ClientConfig, name: Option<&str>) -> Result<ServerProfile> {
     let profile = cfg.selected(APP, name)?;
     let token = resolve_token(&profile)?;
-    new_server_profile(profile.url, token, profile.insecure_http)
+    let mut resolved = new_server_profile(profile.url, token, profile.insecure_http)?;
+    resolved.issuer = profile.issuer;
+    Ok(resolved)
 }
 
 pub fn prompt_hidden_token() -> Result<Option<String>> {

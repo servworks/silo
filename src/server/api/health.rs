@@ -23,7 +23,11 @@ pub fn routes() -> Router<AppState> {
 async fn healthz() -> impl IntoResponse {
     (
         StatusCode::OK,
-        Json(json!({ "status": "ok", "service": "silo" })),
+        Json(json!({
+            "status": "ok",
+            "service": "silo",
+            "version": env!("CARGO_PKG_VERSION"),
+        })),
     )
 }
 

@@ -33,6 +33,12 @@ pub struct Config {
     pub s3_domain: Option<String>,
     #[serde(default, alias = "allowed_hosts")]
     pub allowed_hosts: Vec<String>,
+    #[serde(
+        default,
+        alias = "lifecycle_interval",
+        with = "humantime_serde::option"
+    )]
+    pub lifecycle_interval: Option<Duration>,
     #[serde(default)]
     pub tls: Option<TlsConfig>,
     pub database: DatabaseConfig,
@@ -81,7 +87,7 @@ pub struct AuthConfig {
     pub s3: Option<S3AuthConfig>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct TokenAuthConfig {
     #[serde(default, alias = "hs512_secret_file")]
@@ -92,12 +98,42 @@ pub struct TokenAuthConfig {
     pub mldsa65_pubkey_file: Option<PathBuf>,
     #[serde(default, alias = "hs256_secret_file")]
     pub hs256_secret_file: Option<PathBuf>,
+    #[serde(default, alias = "jwks_url")]
+    pub jwks_url: Option<String>,
+    #[serde(default = "default_jwks_refresh_secs", alias = "jwks_refresh_secs")]
+    pub jwks_refresh_secs: u64,
+    #[serde(default, alias = "revocations_url")]
+    pub revocations_url: Option<String>,
+    #[serde(default, alias = "revocation_webhook_secret_file")]
+    pub revocation_webhook_secret_file: Option<PathBuf>,
     #[serde(default)]
     pub issuer: Option<String>,
     #[serde(default)]
     pub audience: Option<String>,
     #[serde(default, alias = "require_registered_jti")]
     pub require_registered_jti: bool,
+}
+
+fn default_jwks_refresh_secs() -> u64 {
+    300
+}
+
+impl Default for TokenAuthConfig {
+    fn default() -> Self {
+        Self {
+            hs512_secret_file: None,
+            mldsa65_secret_file: None,
+            mldsa65_pubkey_file: None,
+            hs256_secret_file: None,
+            jwks_url: None,
+            jwks_refresh_secs: default_jwks_refresh_secs(),
+            revocations_url: None,
+            revocation_webhook_secret_file: None,
+            issuer: None,
+            audience: None,
+            require_registered_jti: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -145,7 +181,11 @@ pub fn resolve_credential_path(path: &Path) -> PathBuf {
     let creds_dir = std::env::var_os("CREDENTIALS_DIRECTORY")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    resolve_credential_path_with_dir(path, creds_dir.as_deref())
+    let resolved = resolve_credential_path_with_dir(path, creds_dir.as_deref());
+    if resolved != path {
+        return resolved;
+    }
+    oath::config::resolve_credential_path(path)
 }
 
 pub(crate) fn resolve_credential_path_with_dir(path: &Path, creds_dir: Option<&Path>) -> PathBuf {
@@ -236,6 +276,28 @@ impl Config {
                 );
             }
         }
+        if let Some(token) = &self.auth.token {
+            if let Some(url) = &token.jwks_url {
+                let parsed = url::Url::parse(url.trim())
+                    .with_context(|| format!("invalid auth.token.jwks-url {url:?}"))?;
+                ensure!(
+                    matches!(parsed.scheme(), "http" | "https"),
+                    "auth.token.jwks-url must use http or https"
+                );
+                ensure!(
+                    token.jwks_refresh_secs > 0,
+                    "auth.token.jwks-refresh-secs must be > 0"
+                );
+            }
+            if let Some(url) = &token.revocations_url {
+                let parsed = url::Url::parse(url.trim())
+                    .with_context(|| format!("invalid auth.token.revocations-url {url:?}"))?;
+                ensure!(
+                    matches!(parsed.scheme(), "http" | "https"),
+                    "auth.token.revocations-url must use http or https"
+                );
+            }
+        }
         if let Some(proxy) = &self.auth.proxy {
             validate_silo_proxy(proxy)?;
         }
@@ -292,11 +354,29 @@ impl Config {
             cfg.issuer.clone(),
             cfg.audience.clone(),
         )?;
+        let has_jwks = cfg
+            .jwks_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty());
         ensure!(
-            verifier.has_any_verifier(),
-            "[auth.token] requires at least one verification key"
+            verifier.has_any_verifier() || has_jwks,
+            "[auth.token] requires at least one verification key or jwks-url"
         );
         Ok(Some(verifier))
+    }
+
+    pub fn load_revocation_webhook_secret(&self) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        let Some(path) = self
+            .auth
+            .token
+            .as_ref()
+            .and_then(|t| t.revocation_webhook_secret_file.as_deref())
+        else {
+            return Ok(None);
+        };
+        let resolved = resolve_credential_path(path);
+        let secret = oath::config::load_secret_file(&resolved, "revocation-webhook-secret-file")?;
+        Ok(Some(Zeroizing::new(secret.as_bytes().to_vec())))
     }
 
     pub fn load_proxy_auth(&self) -> Result<Option<LoadedProxyAuth>> {
@@ -452,6 +532,7 @@ sts-max-ttl = "45s"
             region: "us-east-1".into(),
             s3_domain: None,
             allowed_hosts: vec![],
+            lifecycle_interval: None,
             tls: None,
             database: DatabaseConfig {
                 url: "sqlite::memory:".into(),

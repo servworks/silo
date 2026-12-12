@@ -29,6 +29,7 @@ async fn spawn_golden_server(dir: &Path) -> (SocketAddr, AppState) {
         region: "us-east-1".into(),
         s3_domain: None,
         allowed_hosts: vec![],
+        lifecycle_interval: None,
         tls: None,
         database: DatabaseConfig {
             url: format!("sqlite://{}?mode=rwc", dir.join("silo.db").display()),
@@ -45,6 +46,7 @@ async fn spawn_golden_server(dir: &Path) -> (SocketAddr, AppState) {
                 issuer: Some("https://auth.servworks.dev/".into()),
                 audience: Some("bank".into()),
                 require_registered_jti: false,
+                ..TokenAuthConfig::default()
             }),
             proxy: None,
             s3: Some(S3AuthConfig {
