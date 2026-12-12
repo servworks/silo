@@ -133,18 +133,20 @@ async fn jwks_only_verification_and_signed_revocation_cascade_to_s3_credentials(
     let base_url = url::Url::parse(&base).unwrap();
     let http = reqwest::Client::new();
 
-    // /healthz reports service and crate version.
-    let health: Value = http
-        .get(format!("{base}/healthz"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(health["status"], "ok");
-    assert_eq!(health["service"], "silo");
-    assert_eq!(health["version"], env!("CARGO_PKG_VERSION"));
+    // /healthz and /health alias report service and crate version.
+    for path in ["/healthz", "/health"] {
+        let health: Value = http
+            .get(format!("{base}{path}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(health["status"], "ok");
+        assert_eq!(health["service"], "silo");
+        assert_eq!(health["version"], env!("CARGO_PKG_VERSION"));
+    }
 
     // Issue ML-DSA-65 JWT with bucket access; silo verifies strictly via dynamic JWKS.
     let mut silo_access = SiloAccess {
@@ -515,4 +517,266 @@ async fn lifecycle_worker_reaps_expired_objects_and_uploads_while_keeping_fresh(
         .unwrap();
     assert!(uploads_xml.contains("tmp/active.bin"));
     assert!(!uploads_xml.contains("tmp/stale.bin"));
+
+    // /readyz reports 503 {"status":"degraded","service":"silo",...} when storage root disappears.
+    std::fs::remove_dir_all(&data_root).unwrap();
+    let degraded = http.get(format!("{base}/readyz")).send().await.unwrap();
+    assert_eq!(degraded.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let degraded_json: Value = degraded.json().await.unwrap();
+    assert_eq!(degraded_json["status"], "degraded");
+    assert_eq!(degraded_json["service"], "silo");
+    assert_eq!(degraded_json["storage"], "error");
+}
+
+fn backdate_ecstore_upload(
+    volumes: &[std::path::PathBuf],
+    bucket: &str,
+    target_key: &str,
+    secs: i64,
+) {
+    let mut updated_any = false;
+    for vol in volumes {
+        let uploads_dir = vol
+            .join(format!("b-{}", hex::encode(bucket.as_bytes())))
+            .join("uploads");
+        let Ok(rd) = std::fs::read_dir(&uploads_dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            if !entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with("u-"))
+            {
+                continue;
+            }
+            let meta_path = entry.path().join("meta.json");
+            let Ok(raw) = std::fs::read_to_string(&meta_path) else {
+                continue;
+            };
+            let Ok(mut val) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            if val["key"].as_str() == Some(target_key) {
+                val["initiated_secs"] = json!(secs);
+                std::fs::write(&meta_path, serde_json::to_vec(&val).unwrap()).unwrap();
+                updated_any = true;
+            }
+        }
+    }
+    assert!(
+        updated_any,
+        "ecstore upload meta for {target_key:?} not found"
+    );
+}
+
+#[tokio::test]
+async fn ecstore_lifecycle_worker_reaps_expired_objects_and_uploads() {
+    oath::tls::install_pq_crypto_provider();
+    let dir = tempfile::tempdir().unwrap();
+    let hs512_path = dir.path().join("hs512.key");
+    let kek_path = dir.path().join("kek");
+    std::fs::write(&hs512_path, generate_hs512_key_b64()).unwrap();
+    std::fs::write(&kek_path, generate_kek_b64()).unwrap();
+
+    let vol_paths: Vec<std::path::PathBuf> = (1..=4)
+        .map(|i| dir.path().join(format!("disk{i}")))
+        .collect();
+    let cfg = Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        control_listen: None,
+        region: "us-east-1".into(),
+        s3_domain: None,
+        allowed_hosts: vec![],
+        lifecycle_interval: Some(Duration::from_secs(3600)),
+        tls: None,
+        database: DatabaseConfig {
+            url: format!("sqlite://{}?mode=rwc", dir.path().join("silo.db").display()),
+        },
+        storage: StorageConfig::Ecstore {
+            volumes: vol_paths.iter().map(|p| p.display().to_string()).collect(),
+            erasure_parity: Some(2),
+            heal_interval: None,
+        },
+        auth: AuthConfig {
+            token: Some(TokenAuthConfig {
+                hs512_secret_file: Some(hs512_path),
+                issuer: Some("https://auth.servworks.dev/".into()),
+                audience: Some("silo".into()),
+                ..TokenAuthConfig::default()
+            }),
+            proxy: None,
+            s3: Some(S3AuthConfig {
+                kek_file: kek_path,
+                allow_sigv2: false,
+                sts_default_ttl: Duration::from_secs(3600),
+                sts_max_ttl: Duration::from_secs(43200),
+                presign_max_ttl: Duration::from_secs(7 * 86400),
+            }),
+        },
+    };
+
+    let (addr, state) = spawn_silo(cfg).await;
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    let (admin_jwt, _, _) = state
+        .token_verifier
+        .as_ref()
+        .unwrap()
+        .issue(
+            "admin".into(),
+            Duration::from_secs(600),
+            true,
+            SiloAccess::default(),
+            None,
+        )
+        .unwrap();
+
+    assert_eq!(
+        http.put(format!("{base}/ec-lc"))
+            .bearer_auth(&admin_jwt)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let lifecycle_xml = concat!(
+        "<LifecycleConfiguration>",
+        "<Rule>",
+        "<ID>ec-expire-tmp</ID>",
+        "<Filter><Prefix>tmp/</Prefix></Filter>",
+        "<Status>Enabled</Status>",
+        "<Expiration><Date>2020-01-01T00:00:00Z</Date></Expiration>",
+        "</Rule>",
+        "<Rule>",
+        "<ID>ec-keep-future</ID>",
+        "<Filter><Prefix>keep/</Prefix></Filter>",
+        "<Status>Enabled</Status>",
+        "<Expiration><Date>2099-01-01T00:00:00Z</Date></Expiration>",
+        "</Rule>",
+        "<Rule>",
+        "<ID>ec-abort-mpu</ID>",
+        "<Filter><Prefix>tmp/</Prefix></Filter>",
+        "<Status>Enabled</Status>",
+        "<AbortIncompleteMultipartUpload><DaysAfterInitiation>1</DaysAfterInitiation></AbortIncompleteMultipartUpload>",
+        "</Rule>",
+        "</LifecycleConfiguration>"
+    );
+    let content_md5 = STANDARD.encode(Md5::digest(lifecycle_xml.as_bytes()));
+    assert_eq!(
+        http.put(format!("{base}/ec-lc?lifecycle"))
+            .bearer_auth(&admin_jwt)
+            .header("content-md5", content_md5)
+            .body(lifecycle_xml)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let got_lc = http
+        .get(format!("{base}/ec-lc?lifecycle"))
+        .bearer_auth(&admin_jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(got_lc.status(), StatusCode::OK);
+    assert!(got_lc.text().await.unwrap().contains("ec-expire-tmp"));
+
+    assert_eq!(
+        http.put(format!("{base}/ec-lc/tmp/gone.txt"))
+            .bearer_auth(&admin_jwt)
+            .body("old")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        http.put(format!("{base}/ec-lc/keep/stay.txt"))
+            .bearer_auth(&admin_jwt)
+            .body("fresh")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        http.post(format!("{base}/ec-lc/tmp/stale.bin?uploads"))
+            .bearer_auth(&admin_jwt)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        http.post(format!("{base}/ec-lc/tmp/fresh.bin?uploads"))
+            .bearer_auth(&admin_jwt)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let two_days_ago = i64::try_from(unix_now()).unwrap() - 2 * 86_400;
+    backdate_ecstore_upload(&vol_paths, "ec-lc", "tmp/stale.bin", two_days_ago);
+
+    let report = run_lifecycle_pass(&state).await.unwrap();
+    assert_eq!(report.expired_objects, 1);
+    assert_eq!(report.aborted_uploads, 1);
+
+    assert_eq!(
+        http.get(format!("{base}/ec-lc/tmp/gone.txt"))
+            .bearer_auth(&admin_jwt)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let kept = http
+        .get(format!("{base}/ec-lc/keep/stay.txt"))
+        .bearer_auth(&admin_jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(kept.status(), StatusCode::OK);
+    assert_eq!(kept.text().await.unwrap(), "fresh");
+
+    let uploads_xml = http
+        .get(format!("{base}/ec-lc?uploads"))
+        .bearer_auth(&admin_jwt)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(uploads_xml.contains("tmp/fresh.bin"));
+    assert!(!uploads_xml.contains("tmp/stale.bin"));
+
+    assert_eq!(
+        http.delete(format!("{base}/ec-lc?lifecycle"))
+            .bearer_auth(&admin_jwt)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        http.get(format!("{base}/ec-lc?lifecycle"))
+            .bearer_auth(&admin_jwt)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
 }

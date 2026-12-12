@@ -73,6 +73,8 @@ enum Command {
         identity: Option<PathBuf>,
         #[arg(long, help = "Allow plain HTTP to a non-loopback host")]
         insecure_http: bool,
+        #[arg(long, help = "Optional issuer URL for shared oath CLI session cache")]
+        issuer: Option<String>,
         #[arg(long, help = "Set this server profile as the default")]
         set_default: bool,
     },
@@ -153,6 +155,7 @@ async fn main() -> Result<()> {
             ssh,
             identity,
             insecure_http,
+            issuer,
             set_default,
         } => {
             let cfg_path = client::resolve_config_path(cli.config)?;
@@ -166,6 +169,7 @@ async fn main() -> Result<()> {
                     ssh,
                     identity,
                     insecure_http,
+                    issuer,
                     set_default,
                 },
             )
@@ -229,7 +233,7 @@ async fn main() -> Result<()> {
 fn init_tracing(is_serve: bool) {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let json_format = is_serve
-        && env::var("SILO_LOG_FORMAT").is_ok_and(|v| v.trim().eq_ignore_ascii_case("json"));
+        && oath::observability::resolve_log_format("SILO") == oath::observability::LogFormat::Json;
     if json_format {
         tracing_subscriber::fmt()
             .json()

@@ -7,13 +7,10 @@ use std::{
 use anyhow::{Context, Result};
 use rustfs_gateway::{BucketName, ObjectKey, ServiceBuilder, UploadIdClaim, resolve_upload_async};
 use rustfs_gateway_fs::FsBackend;
-use rustfs_gateway_types::{
-    RecordedUpload,
-    persistence::{PersistedLifecycleRule, parse_lifecycle},
-};
+use rustfs_gateway_types::{RecordedUpload, persistence::parse_lifecycle};
 use sha2::{Digest, Sha256};
 
-use crate::server::storage::LifecycleReport;
+use crate::server::storage::{LifecycleReport, lifecycle_abort_rules};
 
 pub fn open_fs_backend(path: &Path, region: &str) -> Result<Arc<FsBackend>> {
     let backend = FsBackend::open(path)
@@ -388,16 +385,6 @@ pub async fn gc_expired_uploads(root: &Path, max_age: Duration) -> u64 {
     reaped
 }
 
-fn lifecycle_rule_prefix(rule: &PersistedLifecycleRule) -> Option<&str> {
-    rule.prefix.as_deref().or_else(|| {
-        rule.filter.as_ref().and_then(|f| {
-            f.prefix
-                .as_deref()
-                .or_else(|| f.and.as_ref().and_then(|a| a.prefix.as_deref()))
-        })
-    })
-}
-
 async fn read_bucket_abort_rules(bdir: &Path) -> Vec<(Option<String>, i64)> {
     let lc_path = bdir.join("lifecycle");
     let Ok(meta) = tokio::fs::symlink_metadata(&lc_path).await else {
@@ -418,21 +405,7 @@ async fn read_bucket_abort_rules(bdir: &Path) -> Vec<(Option<String>, i64)> {
     let Ok(cfg) = parse_lifecycle(&rest[nl + 1..]) else {
         return Vec::new();
     };
-    cfg.rules
-        .iter()
-        .filter(|r| r.enabled())
-        .filter_map(|r| {
-            let days = r
-                .abort_incomplete_multipart_upload
-                .as_ref()
-                .and_then(|a| a.days_after_initiation)
-                .filter(|&d| d > 0)?;
-            let prefix = lifecycle_rule_prefix(r)
-                .filter(|p| !p.is_empty())
-                .map(str::to_owned);
-            Some((prefix, i64::from(days)))
-        })
-        .collect()
+    lifecycle_abort_rules(&cfg)
 }
 
 async fn parse_upload_key_and_initiated(

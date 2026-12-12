@@ -1,15 +1,19 @@
 pub mod ecstore;
 pub mod fs;
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::Result;
 use rustfs_gateway::{
     BucketName, Handler, HandlerError, HandlerResult, ObjectKey, Req, ServiceBuilder,
     UploadIdClaim,
-    dto::{DeleteBucket, ListMultipartUploads, ListObjectVersions, ListObjects, ListObjectsV2},
+    dto::{
+        DeleteBucket, LifecycleRule, ListMultipartUploads, ListObjectVersions, ListObjects,
+        ListObjectsV2, Status, Tag,
+    },
 };
 use rustfs_gateway_fs::FsBackend;
+use rustfs_gateway_types::persistence::{PersistedLifecycleConfiguration, PersistedLifecycleRule};
 use serde::Serialize;
 
 use crate::server::config::StorageConfig;
@@ -189,7 +193,7 @@ impl StorageBackend {
     pub async fn run_lifecycle_pass(&self) -> Result<LifecycleReport> {
         match self {
             Self::Fs { path, inner } => fs::run_lifecycle_pass(path, inner).await,
-            Self::EcStore(_) => Ok(LifecycleReport::default()),
+            Self::EcStore(inner) => inner.run_lifecycle_pass().await,
         }
     }
 
@@ -264,4 +268,105 @@ impl StorageBackend {
             Self::EcStore(inner) => Handler::<DeleteBucket>::call(inner.as_ref(), req).await,
         }
     }
+}
+
+pub(crate) fn lifecycle_rule_prefix(rule: &PersistedLifecycleRule) -> Option<&str> {
+    rule.prefix.as_deref().or_else(|| {
+        rule.filter.as_ref().and_then(|f| {
+            f.prefix
+                .as_deref()
+                .or_else(|| f.and.as_ref().and_then(|a| a.prefix.as_deref()))
+        })
+    })
+}
+
+pub(crate) fn lifecycle_abort_rules(
+    cfg: &PersistedLifecycleConfiguration,
+) -> Vec<(Option<String>, i64)> {
+    cfg.rules
+        .iter()
+        .filter(|r| r.enabled())
+        .filter_map(|r| {
+            let days = r
+                .abort_incomplete_multipart_upload
+                .as_ref()
+                .and_then(|a| a.days_after_initiation)
+                .filter(|&d| d > 0)?;
+            let prefix = lifecycle_rule_prefix(r)
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned);
+            Some((prefix, i64::from(days)))
+        })
+        .collect()
+}
+
+fn lifecycle_tag_matches(tags: &BTreeMap<String, String>, required: &Tag) -> bool {
+    let Some((k, v)) = required.key.as_deref().zip(required.value.as_deref()) else {
+        return false;
+    };
+    tags.get(k).is_some_and(|held| held == v)
+}
+
+fn lifecycle_rule_selects(
+    rule: &LifecycleRule,
+    key: &str,
+    size: i64,
+    tags: &BTreeMap<String, String>,
+) -> bool {
+    if rule.prefix.as_deref().is_some_and(|p| !key.starts_with(p)) {
+        return false;
+    }
+    let Some(filter) = rule.filter.as_ref() else {
+        return true;
+    };
+    if filter
+        .tag
+        .as_ref()
+        .is_some_and(|req| !lifecycle_tag_matches(tags, req))
+        || filter
+            .prefix
+            .as_deref()
+            .is_some_and(|p| !key.starts_with(p))
+        || filter
+            .object_size_greater_than
+            .is_some_and(|min| size <= min)
+        || filter.object_size_less_than.is_some_and(|max| size >= max)
+    {
+        return false;
+    }
+    let Some(and) = filter.and.as_ref() else {
+        return true;
+    };
+    and.tags.iter().all(|req| lifecycle_tag_matches(tags, req))
+        && and.prefix.as_deref().is_none_or(|p| key.starts_with(p))
+        && and.object_size_greater_than.is_none_or(|min| size > min)
+        && and.object_size_less_than.is_none_or(|max| size < max)
+}
+
+pub(crate) fn lifecycle_rule_expires_object(
+    rule: &LifecycleRule,
+    key: &str,
+    size: i64,
+    tags: &BTreeMap<String, String>,
+    modified_secs: i64,
+    now_secs: i64,
+) -> bool {
+    if rule.status.as_str() != Status::ENABLED.as_str()
+        || !lifecycle_rule_selects(rule, key, size, tags)
+    {
+        return false;
+    }
+    let Some(exp) = rule.expiration.as_ref() else {
+        return false;
+    };
+    let date_elapsed = exp.date.as_ref().is_some_and(|d| now_secs >= d.secs());
+    let days_elapsed = exp.days.is_some_and(|days| {
+        let Some(required_age) = i64::from(days).checked_mul(86_400) else {
+            return false;
+        };
+        now_secs
+            .checked_sub(modified_secs)
+            .is_some_and(|age| age >= required_age)
+    });
+    date_elapsed || days_elapsed
 }

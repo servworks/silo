@@ -17,25 +17,31 @@ use rustfs_gateway::{
     HandlerResult, MissingObject, ObjectKey, Req, ResourceVisibility, Resp, ServiceBuilder,
     Timestamp, UploadIdClaim,
     dto::{
-        AbortMultipartUpload, AbortMultipartUploadOutput, Bucket, CommonPrefix,
-        CompleteMultipartUpload, CompleteMultipartUploadOutput, CopyObject, CopyObjectOutput,
-        CreateBucket, CreateBucketOutput, CreateMultipartUpload, CreateMultipartUploadOutput,
-        DeleteBucket, DeleteBucketOutput, DeleteObject, DeleteObjectOutput, DeleteObjectTagging,
-        DeleteObjectTaggingOutput, DeleteObjects, DeleteObjectsOutput, DeletedObject,
+        AbortMultipartUpload, AbortMultipartUploadOutput, Bucket, BucketLifecycleConfiguration,
+        CommonPrefix, CompleteMultipartUpload, CompleteMultipartUploadOutput, CopyObject,
+        CopyObjectOutput, CreateBucket, CreateBucketOutput, CreateMultipartUpload,
+        CreateMultipartUploadOutput, DeleteBucket, DeleteBucketLifecycle,
+        DeleteBucketLifecycleOutput, DeleteBucketOutput, DeleteObject, DeleteObjectOutput,
+        DeleteObjectTagging, DeleteObjectTaggingOutput, DeleteObjects, DeleteObjectsOutput,
+        DeletedObject, GetBucketLifecycleConfiguration, GetBucketLifecycleConfigurationOutput,
         GetBucketLocation, GetBucketLocationOutput, GetObject, GetObjectOutput, GetObjectTagging,
         GetObjectTaggingOutput, HeadBucket, HeadBucketOutput, HeadObject, HeadObjectOutput,
         ListBuckets, ListBucketsOutput, ListMultipartUploads, ListMultipartUploadsOutput,
         ListObjects, ListObjectsOutput, ListObjectsV2, ListObjectsV2Output, ListParts,
         ListPartsOutput, LocationConstraint, MetadataDirective, MultipartUpload, Object, Owner,
-        Part, PutObject, PutObjectOutput, PutObjectTagging, PutObjectTaggingOutput, Tag,
-        UploadPart, UploadPartOutput,
+        Part, PutBucketLifecycleConfiguration, PutBucketLifecycleConfigurationOutput, PutObject,
+        PutObjectOutput, PutObjectTagging, PutObjectTaggingOutput, Status, Tag,
+        TransitionDefaultMinimumObjectSize, UploadPart, UploadPartOutput,
     },
-    resolve_upload_async,
+    resolve_upload_async, validate_lifecycle,
 };
 use rustfs_gateway_stream::{
     PayloadCaps, PayloadRead, PayloadStream, StreamError, TrailingHeaders,
 };
-use rustfs_gateway_types::{OpaqueString, RecordedUpload};
+use rustfs_gateway_types::{
+    OpaqueString, RecordedUpload,
+    persistence::{parse_lifecycle, parse_lifecycle_dto, serialize_lifecycle_dto},
+};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use tokio::{
@@ -44,11 +50,15 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::server::storage::{DriveStatus, HealReport, TopologyReport};
+use crate::server::storage::{
+    DriveStatus, HealReport, LifecycleReport, TopologyReport, lifecycle_abort_rules,
+    lifecycle_rule_expires_object,
+};
 
 const OBJECTS_DIR: &str = "objects";
 const UPLOADS_DIR: &str = "uploads";
 const MANIFEST_FILE: &str = "manifest.json";
+const LIFECYCLE_FILE: &str = "lifecycle.json";
 const BUCKET_DELETED_FILE: &str = ".deleted";
 const LEGACY_GENERATION_SENTINEL: &str = "__legacy__";
 const BLOCK_SIZE: usize = 1024 * 1024;
@@ -111,6 +121,15 @@ impl RecordedUpload for UploadMeta {
     fn key(&self) -> &str {
         &self.key
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EcLifecycleRecord {
+    updated_nanos: u128,
+    deleted: bool,
+    xml: String,
+    #[serde(default)]
+    minimum_object_size: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -704,6 +723,9 @@ impl EcStoreBackend {
             .register::<GetObjectTagging, _>(Arc::clone(self))
             .register::<PutObjectTagging, _>(Arc::clone(self))
             .register::<DeleteObjectTagging, _>(Arc::clone(self))
+            .register::<GetBucketLifecycleConfiguration, _>(Arc::clone(self))
+            .register::<PutBucketLifecycleConfiguration, _>(Arc::clone(self))
+            .register::<DeleteBucketLifecycle, _>(Arc::clone(self))
     }
 
     fn next_timestamp(&self) -> (i64, u128) {
@@ -2620,6 +2642,7 @@ impl Handler<DeleteBucket> for EcStoreBackend {
             let bdir = Self::bucket_dir(vol, &bucket);
             let _ = tokio::fs::remove_dir_all(bdir.join(OBJECTS_DIR)).await;
             let _ = tokio::fs::remove_dir_all(bdir.join(UPLOADS_DIR)).await;
+            let _ = tokio::fs::remove_file(bdir.join(LIFECYCLE_FILE)).await;
             if Self::atomic_write(&bdir.join(BUCKET_DELETED_FILE), b"deleted")
                 .await
                 .is_ok()
@@ -4005,6 +4028,283 @@ impl Handler<DeleteObjectTagging> for EcStoreBackend {
         manifest.last_modified_nanos = nanos;
         self.commit_manifest(bucket, key, &manifest).await?;
         Ok(Resp::new(DeleteObjectTaggingOutput::default()))
+    }
+}
+
+fn normalize_lifecycle_rules(cfg: &mut BucketLifecycleConfiguration) -> Result<(), HandlerError> {
+    let mut taken: BTreeSet<String> = cfg.rules.iter().filter_map(|r| r.id.clone()).collect();
+    for (idx, rule) in cfg.rules.iter_mut().enumerate() {
+        if rule.id.is_none() {
+            let mut suffix = 0usize;
+            let mut generated = format!("rule-{idx}");
+            while taken.contains(&generated) {
+                suffix += 1;
+                generated = format!("rule-{idx}-{suffix}");
+            }
+            taken.insert(generated.clone());
+            rule.id = Some(generated);
+        }
+        if rule.status.as_str() != Status::ENABLED.as_str()
+            && rule.status.as_str() != Status::DISABLED.as_str()
+        {
+            return Err(HandlerError::new(
+                ErrorCode::MALFORMED_XML,
+                "Malformed XML: Rule status must be either Enabled or Disabled",
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl EcStoreBackend {
+    async fn read_lifecycle_record(&self, bucket: &str) -> Option<EcLifecycleRecord> {
+        let mut best: Option<EcLifecycleRecord> = None;
+        for vol in &self.inner.volumes {
+            let path = Self::bucket_dir(vol, bucket).join(LIFECYCLE_FILE);
+            let Ok(bytes) = tokio::fs::read(&path).await else {
+                continue;
+            };
+            let Ok(rec) = serde_json::from_slice::<EcLifecycleRecord>(&bytes) else {
+                continue;
+            };
+            if best
+                .as_ref()
+                .is_none_or(|prev| rec.updated_nanos > prev.updated_nanos)
+            {
+                best = Some(rec);
+            }
+        }
+        best.filter(|r| !r.deleted)
+    }
+
+    async fn write_lifecycle_record(
+        &self,
+        bucket: &str,
+        record: &EcLifecycleRecord,
+    ) -> Result<(), HandlerError> {
+        let bytes = serde_json::to_vec(record)
+            .map_err(|_| HandlerError::internal_error("failed to serialize lifecycle record"))?;
+        let mut written = 0usize;
+        for vol in &self.inner.volumes {
+            if !Self::volume_online(vol).await {
+                continue;
+            }
+            let bdir = Self::bucket_dir(vol, bucket);
+            if !tokio::fs::metadata(&bdir).await.is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            if Self::atomic_write(&bdir.join(LIFECYCLE_FILE), &bytes)
+                .await
+                .is_ok()
+            {
+                written += 1;
+            }
+        }
+        if written < self.inner.write_quorum {
+            return Err(HandlerError::internal_error(
+                "failed to achieve lifecycle write quorum",
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn run_lifecycle_pass(&self) -> Result<LifecycleReport> {
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_secs()).ok())
+            .unwrap_or(0);
+        let mut report = LifecycleReport::default();
+
+        for bucket in self.list_all_bucket_names().await {
+            let Some(rec) = self.read_lifecycle_record(&bucket).await else {
+                continue;
+            };
+            let Ok(dto_cfg) = parse_lifecycle_dto(rec.xml.as_bytes()) else {
+                continue;
+            };
+            let Ok(persisted_cfg) = parse_lifecycle(rec.xml.as_bytes()) else {
+                continue;
+            };
+
+            let manifests = self.list_all_manifests(&bucket).await;
+            for manifest in manifests {
+                let size = i64::try_from(manifest.size).unwrap_or(i64::MAX);
+                let should_expire = dto_cfg.rules.iter().any(|rule| {
+                    lifecycle_rule_expires_object(
+                        rule,
+                        &manifest.key,
+                        size,
+                        &manifest.tags,
+                        manifest.last_modified_secs,
+                        now_secs,
+                    )
+                });
+                if !should_expire {
+                    continue;
+                }
+                let _bucket_guard = self.bucket_lock(&bucket).read().await;
+                let _obj_guard = self.object_lock(&bucket, &manifest.key).write().await;
+                let Some(current) = self.read_manifest(&bucket, &manifest.key).await else {
+                    continue;
+                };
+                if current.generation_id != manifest.generation_id
+                    || current.last_modified_nanos != manifest.last_modified_nanos
+                {
+                    continue;
+                }
+                if self
+                    .delete_object_locked(&bucket, &manifest.key)
+                    .await
+                    .is_ok()
+                {
+                    report.expired_objects = report.expired_objects.saturating_add(1);
+                }
+            }
+
+            let abort_rules = lifecycle_abort_rules(&persisted_cfg);
+            if abort_rules.is_empty() {
+                continue;
+            }
+            let mut upload_dirs: BTreeSet<String> = BTreeSet::new();
+            for vol in &self.inner.volumes {
+                let udir = Self::bucket_dir(vol, &bucket).join(UPLOADS_DIR);
+                let Ok(mut rd) = tokio::fs::read_dir(&udir).await else {
+                    continue;
+                };
+                while let Ok(Some(entry)) = rd.next_entry().await {
+                    if let Some(name) = entry.file_name().to_str()
+                        && name.starts_with("u-")
+                    {
+                        upload_dirs.insert(name.to_owned());
+                    }
+                }
+            }
+            for dir_name in upload_dirs {
+                let _bucket_guard = self.bucket_lock(&bucket).read().await;
+                let _upload_guard = self.upload_lock_by_dir(&bucket, &dir_name).write().await;
+                let mut candidates = Vec::with_capacity(self.inner.volumes.len());
+                for vol in &self.inner.volumes {
+                    let path = Self::bucket_dir(vol, &bucket)
+                        .join(UPLOADS_DIR)
+                        .join(&dir_name)
+                        .join("meta.json");
+                    if let Ok(bytes) = tokio::fs::read(&path).await
+                        && let Ok(meta) = serde_json::from_slice::<UploadMeta>(&bytes)
+                    {
+                        candidates.push(meta);
+                    }
+                }
+                let Some(meta) = select_quorum_upload_meta(candidates, self.inner.data_shards)
+                else {
+                    continue;
+                };
+                if meta.aborted_or_completed {
+                    continue;
+                }
+                let age = now_secs.saturating_sub(meta.initiated_secs);
+                let should_abort = abort_rules.iter().any(|(prefix, days)| {
+                    prefix.as_deref().is_none_or(|p| meta.key.starts_with(p))
+                        && age >= days.saturating_mul(86_400)
+                });
+                if should_abort
+                    && self
+                        .cleanup_or_tombstone_upload_by_dir(&bucket, &dir_name, &meta)
+                        .await
+                        .is_ok()
+                {
+                    report.aborted_uploads = report.aborted_uploads.saturating_add(1);
+                }
+            }
+        }
+
+        Ok(report)
+    }
+}
+
+impl Handler<GetBucketLifecycleConfiguration> for EcStoreBackend {
+    async fn call(
+        &self,
+        request: Req<GetBucketLifecycleConfiguration>,
+    ) -> HandlerResult<GetBucketLifecycleConfiguration> {
+        let bucket = request.input().bucket.as_str().to_owned();
+        let _bucket_guard = self.bucket_lock(&bucket).read().await;
+        self.require_bucket(&bucket).await?;
+        let rec = self.read_lifecycle_record(&bucket).await.ok_or_else(|| {
+            HandlerError::new(
+                ErrorCode::NO_SUCH_LIFECYCLE_CONFIGURATION,
+                "The lifecycle configuration does not exist",
+            )
+        })?;
+        let cfg = parse_lifecycle_dto(rec.xml.as_bytes()).map_err(|_| {
+            HandlerError::internal_error("stored lifecycle configuration is unreadable")
+        })?;
+        Ok(Resp::new(GetBucketLifecycleConfigurationOutput {
+            rules: cfg.rules,
+            transition_default_minimum_object_size: rec
+                .minimum_object_size
+                .map(TransitionDefaultMinimumObjectSize::custom),
+        }))
+    }
+}
+
+impl Handler<PutBucketLifecycleConfiguration> for EcStoreBackend {
+    async fn call(
+        &self,
+        request: Req<PutBucketLifecycleConfiguration>,
+    ) -> HandlerResult<PutBucketLifecycleConfiguration> {
+        let input = request.into_input();
+        let bucket = input.bucket.as_str().to_owned();
+        let _bucket_guard = self.bucket_lock(&bucket).read().await;
+        self.require_bucket(&bucket).await?;
+        let Some(mut cfg) = input.lifecycle_configuration else {
+            return Err(HandlerError::new(
+                ErrorCode::INVALID_ARGUMENT,
+                "Invalid argument.",
+            ));
+        };
+        validate_lifecycle(&cfg).map_err(|rej| HandlerError::new(rej.code(), rej.reason()))?;
+        normalize_lifecycle_rules(&mut cfg)?;
+        let xml_bytes = serialize_lifecycle_dto(&cfg).map_err(|_| {
+            HandlerError::internal_error("failed to encode lifecycle configuration")
+        })?;
+        let xml = String::from_utf8(xml_bytes).map_err(|_| {
+            HandlerError::internal_error("encoded lifecycle configuration was not UTF-8")
+        })?;
+        let (_, nanos) = self.next_timestamp();
+        let rec = EcLifecycleRecord {
+            updated_nanos: nanos,
+            deleted: false,
+            xml,
+            minimum_object_size: input
+                .transition_default_minimum_object_size
+                .as_ref()
+                .map(|m| m.as_str().to_owned()),
+        };
+        self.write_lifecycle_record(&bucket, &rec).await?;
+        Ok(Resp::new(PutBucketLifecycleConfigurationOutput {
+            transition_default_minimum_object_size: input.transition_default_minimum_object_size,
+        }))
+    }
+}
+
+impl Handler<DeleteBucketLifecycle> for EcStoreBackend {
+    async fn call(
+        &self,
+        request: Req<DeleteBucketLifecycle>,
+    ) -> HandlerResult<DeleteBucketLifecycle> {
+        let bucket = request.input().bucket.as_str().to_owned();
+        let _bucket_guard = self.bucket_lock(&bucket).read().await;
+        self.require_bucket(&bucket).await?;
+        let (_, nanos) = self.next_timestamp();
+        let rec = EcLifecycleRecord {
+            updated_nanos: nanos,
+            deleted: true,
+            xml: String::new(),
+            minimum_object_size: None,
+        };
+        self.write_lifecycle_record(&bucket, &rec).await?;
+        Ok(Resp::new(DeleteBucketLifecycleOutput::default()))
     }
 }
 

@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 pub use oath::claims::{
     Audience, SERVWORKS_CLAIMS_KEY as SERVWORKS_CLAIM_NAMESPACE, ServworksClaims, SiloAccess,
     SiloBucketPermissions as BucketPermissions, SiloPermission,
-    SiloPrefixPermissions as PrefixPermissions, glob_matches, glob_matches_literal_slash,
+    SiloPrefixPermissions as PrefixPermissions, glob_matches_literal_slash,
 };
 pub use oath::token::{
     TokenAlg, generate_hs512_key_b64,
@@ -113,14 +113,6 @@ impl PrefixPermissionsExt for PrefixPermissions {
     }
 }
 
-fn match_glob(pattern: &str, value: &str, literal_slash: bool) -> bool {
-    if literal_slash {
-        glob_matches_literal_slash(pattern, value)
-    } else {
-        glob_matches(pattern, value)
-    }
-}
-
 const MAX_ACCESS_PATTERNS: usize = 128;
 const MAX_PATTERN_LEN: usize = 256;
 const MAX_WILDCARDS_PER_PATTERN: usize = 4;
@@ -197,54 +189,22 @@ impl SiloAccessExt for SiloAccess {
     }
 
     fn bucket_permissions(&self, bucket: &str) -> BucketPermissions {
-        let mut merged = BucketPermissions::default();
-        for (pattern, perms) in &self.buckets {
-            if glob_matches_literal_slash(pattern, bucket) {
-                merged.merge_or(perms);
-            }
-        }
-        merged
+        SiloAccess::bucket_permissions(self, bucket)
     }
 
     fn prefix_permissions(&self, bucket: &str, key: &str) -> PrefixPermissions {
-        let mut merged = PrefixPermissions::default();
-        for (pattern, perms) in &self.prefixes {
-            if let Some((bucket_pat, key_pat)) = pattern.split_once('/')
-                && glob_matches_literal_slash(bucket_pat, bucket)
-                && glob_matches(key_pat, key)
-            {
-                merged.merge_or(perms);
-            }
-        }
-        merged
+        SiloAccess::prefix_permissions(self, bucket, key)
     }
 
     fn allows_s3(&self, admin: bool, bucket: &str, key: Option<&str>, perm: S3Permission) -> bool {
-        let oath_perm = SiloPermission::from(perm);
-        if self.allows(admin, bucket, None, oath_perm) {
-            return true;
-        }
-        match key {
-            Some(k) => {
-                self.allows(admin, bucket, Some(k), oath_perm)
-                    && match perm {
-                        S3Permission::Read => self.prefix_permissions(bucket, k).read,
-                        S3Permission::Write => self.prefix_permissions(bucket, k).write,
-                        S3Permission::Delete => self.prefix_permissions(bucket, k).delete,
-                        S3Permission::BucketAdmin | S3Permission::CreateBucket => false,
-                    }
-            }
-            None => {
-                perm == S3Permission::Read && self.has_prefix_grant_in_bucket(bucket, |p| p.read)
-            }
-        }
+        self.allows(admin, bucket, key, perm.into())
     }
 
     fn has_any_bucket_access(&self, admin: bool, bucket: &str) -> bool {
         if admin {
             return true;
         }
-        if self.bucket_permissions(bucket).any() {
+        if SiloAccess::bucket_permissions(self, bucket).any() {
             return true;
         }
         self.has_prefix_grant_in_bucket(bucket, |p| p.any())
@@ -287,76 +247,8 @@ impl SiloAccessExt for SiloAccess {
     }
 
     fn subsumes(&self, caller_admin: bool, requested: &SiloAccess) -> bool {
-        if caller_admin {
-            return true;
-        }
-        if requested.create_bucket && !self.create_bucket {
-            return false;
-        }
-        for (req_pat, req_perms) in &requested.buckets {
-            if !req_perms.any() {
-                continue;
-            }
-            let cap = bucket_permissions_for_pattern(self, req_pat);
-            if !req_perms.is_subset_of(&cap) {
-                return false;
-            }
-        }
-        for (req_pat, req_perms) in &requested.prefixes {
-            if !req_perms.any() {
-                continue;
-            }
-            let Some((req_bucket_pat, req_key_pat)) = req_pat.split_once('/') else {
-                return false;
-            };
-            let mut cap = PrefixPermissions::default();
-            let bp = bucket_permissions_for_pattern(self, req_bucket_pat);
-            cap.read |= bp.effective_read();
-            cap.write |= bp.effective_write();
-            cap.delete |= bp.effective_delete();
-            for (pat, perms) in &self.prefixes {
-                if let Some((holder_bucket_pat, holder_key_pat)) = pat.split_once('/')
-                    && pattern_covers(holder_bucket_pat, req_bucket_pat, true)
-                    && pattern_covers(holder_key_pat, req_key_pat, false)
-                {
-                    cap.merge_or(perms);
-                }
-            }
-            if (req_perms.read && !cap.read)
-                || (req_perms.write && !cap.write)
-                || (req_perms.delete && !cap.delete)
-            {
-                return false;
-            }
-        }
-        true
+        self.is_subset_of(caller_admin, requested)
     }
-}
-
-fn bucket_permissions_for_pattern(access: &SiloAccess, requested_pat: &str) -> BucketPermissions {
-    let mut merged = BucketPermissions::default();
-    for (pat, perms) in &access.buckets {
-        if pattern_covers(pat, requested_pat, true) {
-            merged.merge_or(perms);
-        }
-    }
-    merged
-}
-
-fn pattern_covers(holder: &str, requested: &str, literal_slash: bool) -> bool {
-    if literal_slash && requested.contains('/') {
-        return false;
-    }
-    if holder == "*" || holder == requested {
-        return true;
-    }
-    if let Some(prefix) = holder.strip_suffix('*')
-        && !prefix.contains(['*', '?', '['])
-        && requested.starts_with(prefix)
-    {
-        return !literal_slash || !requested[prefix.len()..].contains('/');
-    }
-    !requested.contains(['*', '?', '[']) && match_glob(holder, requested, literal_slash)
 }
 
 enum GlobAtom {
@@ -930,5 +822,29 @@ mod tests {
                 .insert(format!("b-{i}"), BucketPermissions::default());
         }
         assert!(too_many.validate().is_err());
+    }
+
+    #[test]
+    fn bucket_admin_does_not_bypass_create_bucket_flag() {
+        let mut access = SiloAccess {
+            create_bucket: false,
+            ..Default::default()
+        };
+        access.buckets.insert(
+            "owned-*".into(),
+            BucketPermissions {
+                read: false,
+                write: false,
+                delete: false,
+                admin: true,
+            },
+        );
+        assert!(access.allows_s3(false, "owned-a", None, S3Permission::BucketAdmin));
+        assert!(access.allows_s3(false, "owned-a", Some("k"), S3Permission::Delete));
+        assert!(!access.allows_s3(false, "owned-a", None, S3Permission::CreateBucket));
+        assert!(access.allows_s3(true, "owned-a", None, S3Permission::CreateBucket));
+
+        access.create_bucket = true;
+        assert!(access.allows_s3(false, "owned-a", None, S3Permission::CreateBucket));
     }
 }

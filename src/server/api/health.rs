@@ -16,6 +16,7 @@ use crate::server::{
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/health", get(healthz))
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
 }
@@ -31,19 +32,41 @@ async fn healthz() -> impl IntoResponse {
     )
 }
 
-async fn readyz(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
-    if let Err(err) = state.db.ping().await {
-        tracing::error!(error = %err, "readyz database ping failed");
-        return Err(ApiError::ServiceUnavailable("database unavailable".into()));
-    }
-    if !state.storage.is_healthy().await {
+async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
+    let db_ok = match state.db.ping().await {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::error!(error = %err, "readyz database ping failed");
+            false
+        }
+    };
+    let storage_ok = state.storage.is_healthy().await;
+    if !storage_ok {
         tracing::error!("readyz storage health check failed");
-        return Err(ApiError::ServiceUnavailable("storage unavailable".into()));
     }
-    Ok((
-        StatusCode::OK,
-        Json(json!({ "status": "ready", "service": "silo" })),
-    ))
+    if db_ok && storage_ok {
+        (
+            StatusCode::OK,
+            Json(json!({
+                "status": "ready",
+                "service": "silo",
+                "version": env!("CARGO_PKG_VERSION"),
+                "database": "ok",
+                "storage": "ok",
+            })),
+        )
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "status": "degraded",
+                "service": "silo",
+                "version": env!("CARGO_PKG_VERSION"),
+                "database": if db_ok { "ok" } else { "error" },
+                "storage": if storage_ok { "ok" } else { "error" },
+            })),
+        )
+    }
 }
 
 async fn metrics(

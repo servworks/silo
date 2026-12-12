@@ -13,6 +13,23 @@ let
   format = pkgs.formats.toml { };
 
   storageType = cfg.settings.storage.type or "fs";
+  typedTokenSettings =
+    lib.optionalAttrs (cfg.jwksUrl != null) {
+      "jwks-url" = cfg.jwksUrl;
+    }
+    // lib.optionalAttrs (cfg.revocationsUrl != null) {
+      "revocations-url" = cfg.revocationsUrl;
+    }
+    // lib.optionalAttrs (cfg.revocationWebhookSecretFile != null) {
+      "revocation-webhook-secret-file" = "/run/credentials/silo.service/revocation-webhook-secret";
+    };
+  typedSettings =
+    lib.optionalAttrs (cfg.lifecycleInterval != null) {
+      "lifecycle-interval" = cfg.lifecycleInterval;
+    }
+    // lib.optionalAttrs (typedTokenSettings != { }) {
+      auth.token = typedTokenSettings;
+    };
   effectiveSettings = lib.recursiveUpdate (
     {
       database.url = "sqlite:///var/lib/silo/silo.db?mode=rwc";
@@ -22,7 +39,12 @@ let
         path = "/var/lib/silo/data";
       };
     }
-  ) cfg.settings;
+  ) (lib.recursiveUpdate typedSettings cfg.settings);
+  effectiveCredentials =
+    lib.optionalAttrs (cfg.revocationWebhookSecretFile != null) {
+      "revocation-webhook-secret" = cfg.revocationWebhookSecretFile;
+    }
+    // cfg.credentials;
   generatedConfigFile = format.generate "server.toml" effectiveSettings;
   usingGeneratedConfig = cfg.configFile == generatedConfigFile;
 
@@ -50,6 +72,8 @@ let
       "mldsa65_secret_file"
       "hs256-secret-file"
       "hs256_secret_file"
+      "revocation-webhook-secret-file"
+      "revocation_webhook_secret_file"
     ])
     ++ (pick proxy [
       "proxy-secret-file"
@@ -132,7 +156,7 @@ let
     ++ lib.optionals (cfg.environmentFile != null) [
       "--property=EnvironmentFile=${cfg.environmentFile}"
     ]
-    ++ lib.mapAttrsToList (name: path: "--property=LoadCredential=${name}:${path}") cfg.credentials
+    ++ lib.mapAttrsToList (name: path: "--property=LoadCredential=${name}:${path}") effectiveCredentials
     ++ [
       "--property=StateDirectory=silo"
       "--property=StateDirectoryMode=0750"
@@ -222,6 +246,39 @@ in
       default = "monolithic";
       description = "Mode in which to run silo serve.";
     };
+
+    jwksUrl = lib.mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = "Optional PQ JWKS URL for dynamic ML-DSA-65 verification key discovery.";
+    };
+
+    revocationsUrl = lib.mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = "Optional revocation feed URL polled for revoked token JTIs.";
+    };
+
+    revocationWebhookSecretFile = lib.mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = "Optional host path to the HMAC-SHA256 secret for POST /api/v1/internal/revocations (loaded via systemd LoadCredential).";
+    };
+
+    lifecycleInterval = lib.mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = "Optional background S3 bucket lifecycle expiration sweep interval (e.g. \"1h\").";
+    };
+
+    logFormat = lib.mkOption {
+      type = types.enum [
+        "pretty"
+        "json"
+      ];
+      default = "pretty";
+      description = "Log output format for silo serve (sets SILO_LOG_FORMAT).";
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -230,16 +287,16 @@ in
         assertion =
           !usingGeneratedConfig
           || cfg.environmentFile != null
-          || (cfg.settings.auth or null) != null;
-        message = "Either services.silo.configFile, services.silo.environmentFile, or services.silo.settings.auth must be configured.";
+          || (effectiveSettings.auth or null) != null;
+        message = "Either services.silo.configFile, services.silo.environmentFile, or services.silo.settings.auth / jwksUrl must be configured.";
       }
       {
         assertion = cfg.environmentFile == null || isSafeRuntimePath cfg.environmentFile;
         message = "services.silo.environmentFile must be an absolute path outside the Nix store.";
       }
       {
-        assertion = lib.all isSafeRuntimePath (builtins.attrValues cfg.credentials);
-        message = "services.silo.credentials source files must be absolute runtime paths outside the Nix store.";
+        assertion = lib.all isSafeRuntimePath (builtins.attrValues effectiveCredentials);
+        message = "services.silo.credentials and revocationWebhookSecretFile source files must be absolute runtime paths outside the Nix store.";
       }
       {
         assertion = lib.all isSafeRuntimePath secretFilePaths;
@@ -269,11 +326,15 @@ in
       requires = lib.optionals hasLocalPostgresDB [ "postgresql.service" ];
       wants = [ "network-online.target" ];
 
+      environment = {
+        SILO_LOG_FORMAT = cfg.logFormat;
+      };
+
       serviceConfig = {
         ExecStart = "${lib.escapeShellArg "${cfg.package}/bin/silo"} serve -f ${lib.escapeShellArg "${checkedConfigFile}"} --mode ${lib.escapeShellArg cfg.mode}";
         EnvironmentFile = lib.mkIf (cfg.environmentFile != null) cfg.environmentFile;
-        LoadCredential = lib.mkIf (cfg.credentials != { }) (
-          lib.mapAttrsToList (name: path: "${name}:${path}") cfg.credentials
+        LoadCredential = lib.mkIf (effectiveCredentials != { }) (
+          lib.mapAttrsToList (name: path: "${name}:${path}") effectiveCredentials
         );
         StateDirectory = "silo";
         StateDirectoryMode = "0750";

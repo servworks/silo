@@ -270,6 +270,21 @@ pub fn build_control_only_router(state: AppState) -> Router {
         .with_state(state)
 }
 
+pub fn revocation_cursor_path(database_url: &str) -> Option<PathBuf> {
+    let rest = database_url
+        .strip_prefix("sqlite://")
+        .or_else(|| database_url.strip_prefix("sqlite:"))?;
+    let path_str = rest.split('?').next().unwrap_or("").trim();
+    if path_str.is_empty() || path_str == ":memory:" {
+        return None;
+    }
+    let db_path = PathBuf::from(path_str);
+    Some(match db_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join("revocations.cursor"),
+        _ => PathBuf::from("revocations.cursor"),
+    })
+}
+
 pub async fn run_lifecycle_pass(state: &AppState) -> Result<LifecycleReport> {
     let report = state.storage.run_lifecycle_pass().await?;
     if report.expired_objects > 0 || report.aborted_uploads > 0 {
@@ -315,12 +330,14 @@ fn spawn_background_tasks(
             .filter(|u| !u.is_empty())
         {
             let db = state.db.clone();
-            let poller_handle = oath::revocation::spawn_revocation_poller(
+            let cursor_path = revocation_cursor_path(&state.config.database.url);
+            let poller_handle = oath::revocation::spawn_revocation_poller_with_cursor(
                 oath::revocation::RevocationPollerConfig {
                     url: rev_url.to_owned(),
                     bearer_token: None,
                     interval: REVOCATIONS_POLL_INTERVAL,
                 },
+                cursor_path,
                 move |entries| {
                     let db = db.clone();
                     async move {
@@ -706,5 +723,22 @@ mod tests {
             &allowed,
             Some("s3.example.com")
         ));
+    }
+
+    #[test]
+    fn revocation_cursor_path_resolves_for_sqlite_files_only() {
+        assert_eq!(
+            revocation_cursor_path("sqlite:///var/lib/silo/silo.db?mode=rwc"),
+            Some(PathBuf::from("/var/lib/silo/revocations.cursor"))
+        );
+        assert_eq!(
+            revocation_cursor_path("sqlite:local.db"),
+            Some(PathBuf::from("revocations.cursor"))
+        );
+        assert_eq!(revocation_cursor_path("sqlite::memory:"), None);
+        assert_eq!(
+            revocation_cursor_path("postgres://user:pass@localhost/silo"),
+            None
+        );
     }
 }
