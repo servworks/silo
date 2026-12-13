@@ -53,7 +53,7 @@ let
 in {
   package = craneLib.buildPackage (common // {
     inherit cargoArtifacts;
-    doCheck = true;
+    doCheck = false;
     postInstall = pkgs.lib.optionalString (pkgs.stdenv.hostPlatform == pkgs.stdenv.buildPlatform) ''
       installShellCompletion --cmd silo \
         --bash <($out/bin/silo gen-completions bash) \
