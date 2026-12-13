@@ -1265,9 +1265,7 @@ impl EcStoreBackend {
                 continue;
             }
             let bdir = Self::bucket_dir(vol, bucket);
-            let bucket_ready = tokio::fs::metadata(&bdir)
-                .await
-                .is_ok_and(|m| m.is_dir())
+            let bucket_ready = tokio::fs::metadata(&bdir).await.is_ok_and(|m| m.is_dir())
                 && !tokio::fs::try_exists(bdir.join(BUCKET_DELETED_FILE))
                     .await
                     .unwrap_or(false);
@@ -4176,8 +4174,7 @@ impl EcStoreBackend {
     ) -> Result<(), HandlerError> {
         let bytes = serde_json::to_vec(record)
             .map_err(|_| HandlerError::internal_error("failed to serialize lifecycle record"))?;
-        let mut prior_records: Vec<Option<Vec<u8>>> =
-            Vec::with_capacity(self.inner.volumes.len());
+        let mut prior_records: Vec<Option<Vec<u8>>> = Vec::with_capacity(self.inner.volumes.len());
         let mut modified_indices: Vec<usize> = Vec::with_capacity(self.inner.volumes.len());
         let mut written = 0usize;
         for (idx, vol) in self.inner.volumes.iter().enumerate() {

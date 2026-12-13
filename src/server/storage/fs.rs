@@ -340,8 +340,7 @@ async fn upload_last_activity(
     latest
 }
 
-static FS_UPLOAD_GC_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
-    std::sync::OnceLock::new();
+static FS_UPLOAD_GC_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
 
 fn upload_gc_lock() -> &'static tokio::sync::Mutex<()> {
     FS_UPLOAD_GC_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
