@@ -1199,9 +1199,9 @@ async fn bucket_tombstone_prevents_resurrection_and_create_bucket_rolls_back() {
 
     // Taking 3 drives offline drops below write_quorum (4): CreateBucket fails and rolls back.
     let mut backups = Vec::new();
-    for idx in 3..6 {
-        let bk = cluster.disk_paths[idx].with_extension("offline-rb");
-        std::fs::rename(&cluster.disk_paths[idx], &bk).unwrap();
+    for (idx, disk_path) in cluster.disk_paths.iter().enumerate().take(6).skip(3) {
+        let bk = disk_path.with_extension("offline-rb");
+        std::fs::rename(disk_path, &bk).unwrap();
         backups.push((idx, bk));
     }
     assert!(
@@ -1214,8 +1214,8 @@ async fn bucket_tombstone_prevents_resurrection_and_create_bucket_rolls_back() {
             .is_err()
     );
     let bkt_dir_name = format!("b-{}", hex::encode(b"rollback-bkt"));
-    for idx in 0..3 {
-        assert!(!cluster.disk_paths[idx].join(&bkt_dir_name).exists());
+    for disk_path in cluster.disk_paths.iter().take(3) {
+        assert!(!disk_path.join(&bkt_dir_name).exists());
     }
     for (idx, bk) in backups {
         std::fs::rename(&bk, &cluster.disk_paths[idx]).unwrap();
