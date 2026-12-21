@@ -57,24 +57,36 @@ impl DbPool {
     pub async fn migrate(&self) -> Result<()> {
         match self {
             Self::Sqlite(pool) => {
+                let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
                 for stmt in SQLITE_INIT_SQL.split(';') {
                     let trimmed = stmt.trim();
                     if !trimmed.is_empty() {
-                        sqlx::query(trimmed).execute(pool).await?;
+                        sqlx::query(trimmed).execute(&mut *tx).await?;
                     }
                 }
                 let cols = sqlx::query("PRAGMA table_info(tokens)")
-                    .fetch_all(pool)
+                    .fetch_all(&mut *tx)
                     .await?;
                 let has_perms = cols.iter().any(|row| {
                     sqlx::Row::try_get::<String, _>(row, 1)
                         .is_ok_and(|name| name == "permissions_json")
                 });
-                if !has_perms {
-                    sqlx::query("ALTER TABLE tokens ADD COLUMN permissions_json TEXT")
-                        .execute(pool)
-                        .await?;
+                if !has_perms
+                    && let Err(err) =
+                        sqlx::query("ALTER TABLE tokens ADD COLUMN permissions_json TEXT")
+                            .execute(&mut *tx)
+                            .await
+                {
+                    let is_dup = err.as_database_error().is_some_and(|d| {
+                        d.message()
+                            .to_ascii_lowercase()
+                            .contains("duplicate column name")
+                    });
+                    if !is_dup {
+                        return Err(err.into());
+                    }
                 }
+                tx.commit().await?;
             }
             Self::Postgres(pool) => {
                 const MIGRATION_LOCK_KEY: i64 = 0x7369_6c6f_6d69_6772;

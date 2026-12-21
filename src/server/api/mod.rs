@@ -73,7 +73,7 @@ impl IntoResponse for ApiError {
 }
 
 pub fn control_router() -> Router<AppState> {
-    Router::new()
+    let timed = Router::new()
         .merge(auth::endpoints::routes())
         .merge(tokens::routes())
         .merge(keys::routes())
@@ -84,7 +84,10 @@ pub fn control_router() -> Router<AppState> {
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             CONTROL_PLANE_TIMEOUT,
-        ))
+        ));
+
+    timed
+        .merge(admin::heal_routes())
         .layer(RequestBodyLimitLayer::new(CONTROL_PLANE_BODY_LIMIT))
         .layer(middleware::map_response(security_headers))
 }

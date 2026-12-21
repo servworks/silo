@@ -238,13 +238,17 @@ async fn rotate_token(
                 "insufficient permissions to rotate token".into(),
             ));
         }
-        if !is_self_active
-            && let Some(ref sc) = existing.scope
-            && (sc.admin || !identity.access.subsumes(false, &sc.access))
-        {
-            return Err(ApiError::Forbidden(
-                "cannot rotate token with higher privileges".into(),
-            ));
+        if !is_self_active {
+            let Some(ref sc) = existing.scope else {
+                return Err(ApiError::Forbidden(
+                    "cannot rotate legacy token without stored permissions".into(),
+                ));
+            };
+            if sc.admin || !identity.access.subsumes(false, &sc.access) {
+                return Err(ApiError::Forbidden(
+                    "cannot rotate token with higher privileges".into(),
+                ));
+            }
         }
     }
 
@@ -339,10 +343,6 @@ async fn rotate_token(
         }
     }
 
-    tokens::revoke(&state.db, &jti)
-        .await
-        .map_err(ApiError::Internal)?;
-
     let (encoded, claims, used_alg) = verifier
         .issue_at(
             existing.subject.clone(),
@@ -356,8 +356,9 @@ async fn rotate_token(
 
     let exp = i64::try_from(claims.exp)
         .map_err(|e| ApiError::Internal(anyhow::anyhow!("expiry overflow: {e}")))?;
-    tokens::insert_with_parent_and_scope(
+    let rotated = tokens::rotate_atomic(
         &state.db,
+        &jti,
         &claims.jti,
         &existing.name,
         &existing.subject,
@@ -368,6 +369,9 @@ async fn rotate_token(
     )
     .await
     .map_err(ApiError::Internal)?;
+    if !rotated {
+        return Err(ApiError::Conflict("token is already revoked".into()));
+    }
     state.metrics.inc_tokens_issued();
 
     Ok(Json(json!({
@@ -396,9 +400,12 @@ async fn revoke_token(
                 .map_err(ApiError::Internal)?;
             match existing {
                 Some(ref rec) if rec.subject == identity.sub => {
-                    if let Some(ref sc) = rec.scope
-                        && (sc.admin || !identity.access.subsumes(false, &sc.access))
-                    {
+                    let Some(ref sc) = rec.scope else {
+                        return Err(ApiError::Forbidden(
+                            "cannot revoke legacy token without stored permissions".into(),
+                        ));
+                    };
+                    if sc.admin || !identity.access.subsumes(false, &sc.access) {
                         return Err(ApiError::Forbidden(
                             "cannot revoke token with higher privileges".into(),
                         ));

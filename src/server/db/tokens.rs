@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use anyhow::Result;
 use serde::Serialize;
 use sqlx::Row;
@@ -175,12 +177,16 @@ pub async fn check_jti(db: &DbPool, jti: &str) -> Result<JtiStatus> {
     }
 }
 
-/// Returns true if `jti` or any `parent_jti` ancestor in the ledger is revoked.
+/// Returns true if `jti` or any `parent_jti` ancestor is revoked, cyclic, or exceeds max depth.
 pub async fn is_revoked_chain(db: &DbPool, jti: &str) -> Result<bool> {
+    let mut visited = HashSet::new();
     let mut current = jti.to_owned();
     for _ in 0..MAX_PARENT_CHAIN_DEPTH {
         if current.is_empty() {
             return Ok(false);
+        }
+        if !visited.insert(current.clone()) {
+            return Ok(true);
         }
         let Some(row) = get(db, &current).await? else {
             return Ok(false);
@@ -189,11 +195,161 @@ pub async fn is_revoked_chain(db: &DbPool, jti: &str) -> Result<bool> {
             return Ok(true);
         }
         match row.parent_jti {
-            Some(parent) if parent != current => current = parent,
+            Some(parent) if !parent.is_empty() => current = parent,
             _ => return Ok(false),
         }
     }
-    Ok(false)
+    Ok(true)
+}
+
+/// Atomically revokes `old_jti` (with cascade) and inserts `new_jti`.
+/// Returns `Ok(false)` if `old_jti` was already revoked or missing.
+#[allow(clippy::too_many_arguments)]
+pub async fn rotate_atomic(
+    db: &DbPool,
+    old_jti: &str,
+    new_jti: &str,
+    name: &str,
+    subject: &str,
+    alg: &str,
+    expires_at: i64,
+    parent_jti: Option<&str>,
+    scope: Option<&StoredScope>,
+) -> Result<bool> {
+    let now = i64::try_from(unix_now()).unwrap_or(i64::MAX);
+    let perms_json = scope.map(serde_json::to_string).transpose()?;
+    match db {
+        DbPool::Sqlite(pool) => {
+            let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+            let res = sqlx::query("UPDATE tokens SET revoked = 1 WHERE jti = ?1 AND revoked = 0")
+                .bind(old_jti)
+                .execute(&mut *tx)
+                .await?;
+            if res.rows_affected() != 1 {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+            sqlx::query(
+                "UPDATE tokens SET revoked = 1
+                 WHERE jti IN (
+                     WITH RECURSIVE chain(jti) AS (
+                         SELECT ?1
+                         UNION
+                         SELECT t.jti FROM tokens t INNER JOIN chain c ON t.parent_jti = c.jti
+                     )
+                     SELECT jti FROM chain
+                 )",
+            )
+            .bind(old_jti)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE s3_access_keys SET revoked = 1
+                 WHERE parent_jti IN (
+                     WITH RECURSIVE chain(jti) AS (
+                         SELECT ?1
+                         UNION
+                         SELECT t.jti FROM tokens t INNER JOIN chain c ON t.parent_jti = c.jti
+                     )
+                     SELECT jti FROM chain
+                 )",
+            )
+            .bind(old_jti)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "DELETE FROM ssh_keys
+                 WHERE parent_jti IN (
+                     WITH RECURSIVE chain(jti) AS (
+                         SELECT ?1
+                         UNION
+                         SELECT t.jti FROM tokens t INNER JOIN chain c ON t.parent_jti = c.jti
+                     )
+                     SELECT jti FROM chain
+                 )",
+            )
+            .bind(old_jti)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO tokens (jti, name, subject, alg, parent_jti, permissions_json, expires_at, revoked, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8)",
+            )
+            .bind(new_jti)
+            .bind(name)
+            .bind(subject)
+            .bind(alg)
+            .bind(parent_jti)
+            .bind(perms_json)
+            .bind(expires_at)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok(true)
+        }
+        DbPool::Postgres(pool) => {
+            let mut tx = pool.begin().await?;
+            let res =
+                sqlx::query("UPDATE tokens SET revoked = TRUE WHERE jti = $1 AND revoked = FALSE")
+                    .bind(old_jti)
+                    .execute(&mut *tx)
+                    .await?;
+            if res.rows_affected() != 1 {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+            sqlx::query(
+                "WITH RECURSIVE chain(jti) AS (
+                     SELECT $1::TEXT
+                     UNION
+                     SELECT t.jti FROM tokens t INNER JOIN chain c ON t.parent_jti = c.jti
+                 )
+                 UPDATE tokens SET revoked = TRUE WHERE jti IN (SELECT jti FROM chain)",
+            )
+            .bind(old_jti)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "WITH RECURSIVE chain(jti) AS (
+                     SELECT $1::TEXT
+                     UNION
+                     SELECT t.jti FROM tokens t INNER JOIN chain c ON t.parent_jti = c.jti
+                 )
+                 UPDATE s3_access_keys SET revoked = TRUE WHERE parent_jti IN (SELECT jti FROM chain)",
+            )
+            .bind(old_jti)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "WITH RECURSIVE chain(jti) AS (
+                     SELECT $1::TEXT
+                     UNION
+                     SELECT t.jti FROM tokens t INNER JOIN chain c ON t.parent_jti = c.jti
+                 )
+                 DELETE FROM ssh_keys WHERE parent_jti IN (SELECT jti FROM chain)",
+            )
+            .bind(old_jti)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO tokens (jti, name, subject, alg, parent_jti, permissions_json, expires_at, revoked, created_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, FALSE, $8)",
+            )
+            .bind(new_jti)
+            .bind(name)
+            .bind(subject)
+            .bind(alg)
+            .bind(parent_jti)
+            .bind(perms_json)
+            .bind(expires_at)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok(true)
+        }
+    }
 }
 
 /// Revokes a token by jti, inserting a tombstone row if minted externally,

@@ -9,9 +9,11 @@ use serde_json::Value;
 use crate::server::{AppState, api::ApiError, auth::Identity};
 
 pub fn routes() -> Router<AppState> {
-    Router::new()
-        .route("/api/v1/admin/heal", post(run_heal))
-        .route("/api/v1/admin/topology", get(get_topology))
+    Router::new().route("/api/v1/admin/topology", get(get_topology))
+}
+
+pub fn heal_routes() -> Router<AppState> {
+    Router::new().route("/api/v1/admin/heal", post(run_heal))
 }
 
 #[derive(Deserialize, Default)]
@@ -34,6 +36,10 @@ async fn run_heal(
     body: Option<Json<HealRequest>>,
 ) -> Result<Json<Value>, ApiError> {
     identity.require_admin()?;
+    let _guard = state
+        .heal_lock
+        .try_lock()
+        .map_err(|_| ApiError::Conflict("storage heal already in progress".into()))?;
     let prefix = body
         .and_then(|Json(b)| b.prefix)
         .or(query.prefix)

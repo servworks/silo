@@ -43,6 +43,29 @@ impl ApiClient {
         self.inner.get_json(path).await
     }
 
+    pub async fn get_root_json_or_status(&self, path: &str) -> Result<Value> {
+        let resp = self
+            .inner
+            .request(Method::GET, path)?
+            .send()
+            .await
+            .context("sending request to silo server")?;
+        let status = resp.status();
+        let text = oath::client::read_bounded(resp, 1024 * 1024).await?;
+        if !status.is_success() {
+            return Err(oath::client::HttpApiError::from_response(status, text).into());
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Ok(serde_json::json!({ "status": "ok" }));
+        }
+        Ok(match serde_json::from_str::<Value>(trimmed) {
+            Ok(val) if val.is_object() => val,
+            Ok(Value::String(s)) => serde_json::json!({ "status": s }),
+            _ => serde_json::json!({ "status": trimmed }),
+        })
+    }
+
     pub fn base_url(&self) -> &Url {
         &self.inner.base_url
     }

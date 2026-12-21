@@ -1,12 +1,15 @@
 use std::{
-    ffi::OsString,
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow};
 use clap::Subcommand;
-use oath::cli::{GlobalArgs, Table, emit_output, print_kv};
+pub use oath::token::pubkey_path_for;
+use oath::{
+    cli::{GlobalArgs, Table, emit_output, print_kv},
+    token::write_secret_file,
+};
 use serde_json::json;
 use zeroize::Zeroizing;
 
@@ -98,12 +101,6 @@ pub enum KekAdminCommand {
 pub enum DbAdminCommand {
     /// Apply embedded database schema migrations
     Migrate,
-}
-
-pub fn pubkey_path_for(secret_path: &Path) -> PathBuf {
-    let mut os: OsString = secret_path.as_os_str().to_os_string();
-    os.push(".pub");
-    PathBuf::from(os)
 }
 
 pub async fn run(global: &GlobalArgs, cmd: AdminCommand) -> Result<()> {
@@ -361,27 +358,6 @@ fn write_secret_or_stdout(
             })
         }
     }
-}
-
-fn write_secret_file(path: &Path, content: &str) -> Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".silo-secret-")
-        .permissions(std::fs::Permissions::from_mode(0o600))
-        .tempfile_in(parent)
-        .with_context(|| format!("creating temp secret file in {}", parent.display()))?;
-    tmp.write_all(content.as_bytes())?;
-    tmp.write_all(b"\n")?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path)
-        .map_err(|e| anyhow!("persisting secret file {}: {}", path.display(), e.error))?;
-    Ok(())
 }
 
 #[cfg(test)]

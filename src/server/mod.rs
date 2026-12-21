@@ -77,6 +77,7 @@ pub struct AppState {
     pub storage: StorageBackend,
     pub s3_service: S3Service,
     pub metrics: Arc<Metrics>,
+    pub heal_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AppState {
@@ -129,6 +130,7 @@ impl AppState {
             storage,
             s3_service,
             metrics,
+            heal_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 }

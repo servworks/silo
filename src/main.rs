@@ -191,9 +191,9 @@ async fn run(cli: Cli) -> Result<()> {
             }
             SystemCommand::Health => {
                 let api = ApiClient::from_global(g).await?;
-                let health = api.get_root_json("/healthz").await?;
+                let health = api.get_root_json_or_status("/healthz").await?;
                 let ready = api
-                    .get_root_json("/readyz")
+                    .get_root_json_or_status("/readyz")
                     .await
                     .unwrap_or_else(|_| json!({ "status": "degraded" }));
                 let out = json!({ "healthz": health, "readyz": ready });
@@ -216,7 +216,9 @@ async fn run(cli: Cli) -> Result<()> {
             SystemCommand::Schema => {
                 let api = ApiClient::from_global(g).await?;
                 let val = api.get_root_json("/api/v1/schema").await?;
-                println!("{}", serde_json::to_string_pretty(&val)?);
+                if !g.quiet {
+                    println!("{}", serde_json::to_string_pretty(&val)?);
+                }
                 Ok(())
             }
             SystemCommand::Completions { .. } => unreachable!(),

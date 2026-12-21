@@ -375,6 +375,7 @@ fn spawn_background_tasks(
         && !interval_dur.is_zero()
     {
         let storage = state.storage.clone();
+        let heal_lock = Arc::clone(&state.heal_lock);
         let dur = *interval_dur;
         let mut rx = shutdown_rx.clone();
         handles.push(tokio::spawn(async move {
@@ -385,6 +386,10 @@ fn spawn_background_tasks(
                 tokio::select! {
                     _ = rx.changed() => break,
                     _ = ticker.tick() => {
+                        let Ok(_guard) = heal_lock.try_lock() else {
+                            tracing::info!("skipping periodic ecstore heal; heal already in progress");
+                            continue;
+                        };
                         match storage.heal(None).await {
                             Ok(report) => tracing::info!(
                                 objects_scanned = report.objects_scanned,

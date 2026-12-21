@@ -12,11 +12,7 @@ use crate::server::{
     Metrics,
     api::{buckets::is_reserved_bucket_name, keys::open_key_payload},
     crypto::Kek,
-    db::{
-        DbPool, buckets, s3_keys,
-        ssh_keys::StoredScope,
-        tokens::{self, JtiStatus},
-    },
+    db::{DbPool, buckets, s3_keys, ssh_keys::StoredScope, tokens},
     token::{S3Permission, SiloAccessExt, unix_now},
 };
 
@@ -87,7 +83,7 @@ pub async fn is_key_active(db: &DbPool, record: &s3_keys::S3KeyRecord) -> anyhow
         return Ok(false);
     }
     if let Some(parent_jti) = &record.parent_jti
-        && tokens::check_jti(db, parent_jti).await? == JtiStatus::Revoked
+        && tokens::is_revoked_chain(db, parent_jti).await?
     {
         return Ok(false);
     }
