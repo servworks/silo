@@ -56,9 +56,9 @@ in {
     doCheck = false;
     postInstall = pkgs.lib.optionalString (pkgs.stdenv.hostPlatform == pkgs.stdenv.buildPlatform) ''
       installShellCompletion --cmd silo \
-        --bash <($out/bin/silo gen-completions bash) \
-        --zsh <($out/bin/silo gen-completions zsh) \
-        --fish <($out/bin/silo gen-completions fish)
+        --bash <($out/bin/silo system completions bash) \
+        --zsh <($out/bin/silo system completions zsh) \
+        --fish <($out/bin/silo system completions fish)
     '';
     meta.mainProgram = "silo";
   });

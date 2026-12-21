@@ -2252,7 +2252,7 @@ dependencies = [
 [[package]]
 name = "oath"
 version = "0.5.0"
-source = "git+https://github.com/servworks/gate.git?tag=v0.4.0#e1df56ccdcf1d4b3bbfbdf3e14c158256d1bb87e"
+source = "git+https://github.com/servworks/gate.git?tag=v0.4.1#0e81becfb74c9d7c6d8d1a181b4e86d5233381bd"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -3443,7 +3443,7 @@ dependencies = [
 
 [[package]]
 name = "silo"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aes-gcm",
  "anyhow",

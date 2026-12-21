@@ -3,9 +3,7 @@ use std::{io::IsTerminal, path::PathBuf};
 use anyhow::{Result, ensure};
 use url::Url;
 
-pub use oath::client::{
-    ClientApp, ClientConfig, OathSessionStore, ServerProfile, validate_server_url,
-};
+pub use oath::client::{ClientApp, ClientConfig, ServerProfile, validate_server_url};
 
 pub const APP: ClientApp = ClientApp::new("silo", "SILO");
 

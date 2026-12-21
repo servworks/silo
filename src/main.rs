@@ -74,8 +74,6 @@ enum Command {
     Logout(AuthLogoutArgs),
     #[command(hide = true)]
     Whoami,
-    #[command(name = "gen-completions", hide = true)]
-    GenCompletions { shell: Shell },
 }
 
 #[derive(Debug, Subcommand)]
@@ -96,8 +94,7 @@ enum SystemCommand {
 }
 
 async fn run(cli: Cli) -> Result<()> {
-    if let Command::GenCompletions { shell }
-    | Command::System {
+    if let Command::System {
         command: SystemCommand::Completions { shell },
     } = cli.command
     {
@@ -231,7 +228,6 @@ async fn run(cli: Cli) -> Result<()> {
             let api = ApiClient::from_global(g).await?;
             login::run_whoami(&api, g).await
         }
-        Command::GenCompletions { .. } => unreachable!(),
     }
 }
 
