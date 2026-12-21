@@ -1,12 +1,13 @@
 CREATE TABLE IF NOT EXISTS tokens (
-    jti        TEXT PRIMARY KEY,
-    name       TEXT NOT NULL DEFAULT '',
-    subject    TEXT NOT NULL,
-    alg        TEXT NOT NULL DEFAULT '',
-    parent_jti TEXT,
-    expires_at BIGINT NOT NULL,
-    revoked    BOOLEAN NOT NULL DEFAULT FALSE,
-    created_at BIGINT NOT NULL
+    jti              TEXT PRIMARY KEY,
+    name             TEXT NOT NULL DEFAULT '',
+    subject          TEXT NOT NULL,
+    alg              TEXT NOT NULL DEFAULT '',
+    parent_jti       TEXT,
+    permissions_json TEXT,
+    expires_at       BIGINT NOT NULL,
+    revoked          BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at       BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_tokens_subject ON tokens(subject);
 CREATE INDEX IF NOT EXISTS idx_tokens_parent_jti ON tokens(parent_jti) WHERE parent_jti IS NOT NULL;

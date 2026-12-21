@@ -2251,12 +2251,13 @@ dependencies = [
 
 [[package]]
 name = "oath"
-version = "0.4.0"
-source = "git+https://github.com/servworks/gate.git?tag=v0.3.1#ad5d8bb56269bb5d5ce55db0dfcb56eb396b5ef2"
+version = "0.5.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
  "base64 0.23.1",
+ "clap",
+ "clap_complete",
  "fips204",
  "glob",
  "hex",

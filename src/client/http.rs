@@ -1,11 +1,14 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
+use oath::cli::GlobalArgs;
 use reqwest::{Body, Method, Response};
 use serde_json::Value;
 use url::Url;
 
-use crate::client::config::{ServerProfile, ensure_transport, new_server_profile, resolve_token};
+use crate::client::config::{
+    APP, ServerProfile, ensure_transport, new_server_profile, resolve_token,
+};
 
 pub struct ApiClient {
     inner: oath::client::ApiClient,
@@ -21,6 +24,23 @@ impl ApiClient {
         )?;
         let inner = oath::client::ApiClient::from_profile(&profile)?;
         Ok(Self { inner })
+    }
+
+    pub fn from_oath(mut inner: oath::client::ApiClient) -> Result<Self> {
+        if !inner.base_url.path().ends_with('/') {
+            let p = format!("{}/", inner.base_url.path());
+            inner.base_url.set_path(&p);
+        }
+        Ok(Self { inner })
+    }
+
+    pub async fn from_global(global: &GlobalArgs) -> Result<Self> {
+        let inner = global.api_client(APP, "silo").await?;
+        Self::from_oath(inner)
+    }
+
+    pub async fn get_root_json(&self, path: &str) -> Result<Value> {
+        self.inner.get_json(path).await
     }
 
     pub fn base_url(&self) -> &Url {

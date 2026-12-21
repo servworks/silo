@@ -63,6 +63,18 @@ impl DbPool {
                         sqlx::query(trimmed).execute(pool).await?;
                     }
                 }
+                let cols = sqlx::query("PRAGMA table_info(tokens)")
+                    .fetch_all(pool)
+                    .await?;
+                let has_perms = cols.iter().any(|row| {
+                    sqlx::Row::try_get::<String, _>(row, 1)
+                        .is_ok_and(|name| name == "permissions_json")
+                });
+                if !has_perms {
+                    sqlx::query("ALTER TABLE tokens ADD COLUMN permissions_json TEXT")
+                        .execute(pool)
+                        .await?;
+                }
             }
             Self::Postgres(pool) => {
                 const MIGRATION_LOCK_KEY: i64 = 0x7369_6c6f_6d69_6772;
@@ -77,6 +89,9 @@ impl DbPool {
                         sqlx::query(trimmed).execute(&mut *tx).await?;
                     }
                 }
+                sqlx::query("ALTER TABLE tokens ADD COLUMN IF NOT EXISTS permissions_json TEXT")
+                    .execute(&mut *tx)
+                    .await?;
                 tx.commit().await?;
             }
         }

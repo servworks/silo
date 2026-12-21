@@ -48,6 +48,8 @@ pub fn new_server_profile(
         token,
         token_file: None,
         issuer: None,
+        credential_helper: None,
+        credential_key: None,
         insecure_http,
     })
 }
@@ -68,6 +70,8 @@ pub fn resolve_profile(cfg: &ClientConfig, name: Option<&str>) -> Result<ServerP
     let token = resolve_token(&profile)?;
     let mut resolved = new_server_profile(profile.url, token, profile.insecure_http)?;
     resolved.issuer = profile.issuer;
+    resolved.credential_helper = profile.credential_helper;
+    resolved.credential_key = profile.credential_key;
     Ok(resolved)
 }
 
@@ -86,7 +90,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn config_roundtrip_atomic_0600_and_symlink() -> Result<()> {
+    fn config_roundtrip_atomic_0600_symlink_and_zero_inline_secrets() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let cfg_path = dir.path().join("silo/config.toml");
         let mut cfg = ClientConfig {
@@ -107,10 +111,15 @@ mod tests {
             std::fs::metadata(&cfg_path)?.permissions().mode() & 0o777,
             0o600
         );
+        let raw = std::fs::read_to_string(&cfg_path)?;
+        assert!(
+            !raw.contains("tok123"),
+            "config.toml must never serialize inline tokens"
+        );
         let loaded = ClientConfig::load(&cfg_path)?;
         let prof = resolve_profile(&loaded, None)?;
         assert_eq!(prof.url.as_str(), "https://s3.example.com/");
-        assert_eq!(prof.token.as_deref(), Some("tok123"));
+        assert!(prof.token.is_none());
 
         let link = dir.path().join("linked.toml");
         std::os::unix::fs::symlink(&cfg_path, &link)?;
@@ -145,8 +154,8 @@ mod tests {
         );
         let loaded = ClientConfig::load(&link)?;
         assert_eq!(
-            resolve_profile(&loaded, None)?.token.as_deref(),
-            Some("tok")
+            resolve_profile(&loaded, None)?.url.as_str(),
+            "https://s3.example.com/"
         );
         Ok(())
     }

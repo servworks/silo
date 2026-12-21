@@ -2,7 +2,10 @@ use anyhow::Result;
 use serde::Serialize;
 use sqlx::Row;
 
-use crate::server::{db::DbPool, token::unix_now};
+use crate::server::{
+    db::{DbPool, ssh_keys::StoredScope},
+    token::unix_now,
+};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TokenRow {
@@ -12,6 +15,8 @@ pub struct TokenRow {
     pub alg: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_jti: Option<String>,
+    #[serde(skip_serializing)]
+    pub scope: Option<StoredScope>,
     pub expires_at: i64,
     pub revoked: bool,
     pub created_at: i64,
@@ -25,6 +30,7 @@ pub enum JtiStatus {
 }
 
 const TOKENS_LIST_LIMIT: i64 = 10_000;
+const MAX_PARENT_CHAIN_DEPTH: usize = 16;
 
 pub async fn insert(
     db: &DbPool,
@@ -34,7 +40,7 @@ pub async fn insert(
     alg: &str,
     expires_at: i64,
 ) -> Result<()> {
-    insert_with_parent(db, jti, name, subject, alg, expires_at, None).await
+    insert_with_parent_and_scope(db, jti, name, subject, alg, expires_at, None, None).await
 }
 
 pub async fn insert_with_parent(
@@ -46,18 +52,34 @@ pub async fn insert_with_parent(
     expires_at: i64,
     parent_jti: Option<&str>,
 ) -> Result<()> {
+    insert_with_parent_and_scope(db, jti, name, subject, alg, expires_at, parent_jti, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_with_parent_and_scope(
+    db: &DbPool,
+    jti: &str,
+    name: &str,
+    subject: &str,
+    alg: &str,
+    expires_at: i64,
+    parent_jti: Option<&str>,
+    scope: Option<&StoredScope>,
+) -> Result<()> {
     let now = i64::try_from(unix_now()).unwrap_or(i64::MAX);
+    let perms_json = scope.map(serde_json::to_string).transpose()?;
     match db {
         DbPool::Sqlite(pool) => {
             sqlx::query(
-                "INSERT INTO tokens (jti, name, subject, alg, parent_jti, expires_at, revoked, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
+                "INSERT INTO tokens (jti, name, subject, alg, parent_jti, permissions_json, expires_at, revoked, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8)",
             )
             .bind(jti)
             .bind(name)
             .bind(subject)
             .bind(alg)
             .bind(parent_jti)
+            .bind(perms_json)
             .bind(expires_at)
             .bind(now)
             .execute(pool)
@@ -65,14 +87,15 @@ pub async fn insert_with_parent(
         }
         DbPool::Postgres(pool) => {
             sqlx::query(
-                "INSERT INTO tokens (jti, name, subject, alg, parent_jti, expires_at, revoked, created_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, FALSE, $7)",
+                "INSERT INTO tokens (jti, name, subject, alg, parent_jti, permissions_json, expires_at, revoked, created_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, FALSE, $8)",
             )
             .bind(jti)
             .bind(name)
             .bind(subject)
             .bind(alg)
             .bind(parent_jti)
+            .bind(perms_json)
             .bind(expires_at)
             .bind(now)
             .execute(pool)
@@ -80,6 +103,34 @@ pub async fn insert_with_parent(
         }
     }
     Ok(())
+}
+
+pub async fn get(db: &DbPool, jti: &str) -> Result<Option<TokenRow>> {
+    if jti.is_empty() {
+        return Ok(None);
+    }
+    match db {
+        DbPool::Sqlite(pool) => {
+            let row = sqlx::query(
+                "SELECT jti, name, subject, alg, parent_jti, permissions_json, expires_at, revoked, created_at
+                 FROM tokens WHERE jti = ?1",
+            )
+            .bind(jti)
+            .fetch_optional(pool)
+            .await?;
+            row.as_ref().map(parse_sqlite_row).transpose()
+        }
+        DbPool::Postgres(pool) => {
+            let row = sqlx::query(
+                "SELECT jti, name, subject, alg, parent_jti, permissions_json, expires_at, revoked, created_at
+                 FROM tokens WHERE jti = $1",
+            )
+            .bind(jti)
+            .fetch_optional(pool)
+            .await?;
+            row.as_ref().map(parse_pg_row).transpose()
+        }
+    }
 }
 
 pub async fn check_jti(db: &DbPool, jti: &str) -> Result<JtiStatus> {
@@ -122,6 +173,27 @@ pub async fn check_jti(db: &DbPool, jti: &str) -> Result<JtiStatus> {
             })
         }
     }
+}
+
+/// Returns true if `jti` or any `parent_jti` ancestor in the ledger is revoked.
+pub async fn is_revoked_chain(db: &DbPool, jti: &str) -> Result<bool> {
+    let mut current = jti.to_owned();
+    for _ in 0..MAX_PARENT_CHAIN_DEPTH {
+        if current.is_empty() {
+            return Ok(false);
+        }
+        let Some(row) = get(db, &current).await? else {
+            return Ok(false);
+        };
+        if row.revoked {
+            return Ok(true);
+        }
+        match row.parent_jti {
+            Some(parent) if parent != current => current = parent,
+            _ => return Ok(false),
+        }
+    }
+    Ok(false)
 }
 
 /// Revokes a token by jti, inserting a tombstone row if minted externally,
@@ -273,52 +345,89 @@ pub async fn prune_expired_non_revoked(db: &DbPool) -> Result<u64> {
 }
 
 pub async fn list(db: &DbPool) -> Result<Vec<TokenRow>> {
-    match db {
-        DbPool::Sqlite(pool) => {
+    list_for_subject(db, None).await
+}
+
+pub async fn list_for_subject(db: &DbPool, subject: Option<&str>) -> Result<Vec<TokenRow>> {
+    match (db, subject) {
+        (DbPool::Sqlite(pool), None) => {
             let rows = sqlx::query(
-                "SELECT jti, name, subject, alg, parent_jti, expires_at, revoked, created_at
+                "SELECT jti, name, subject, alg, parent_jti, permissions_json, expires_at, revoked, created_at
                  FROM tokens ORDER BY created_at DESC LIMIT ?1",
             )
             .bind(TOKENS_LIST_LIMIT)
             .fetch_all(pool)
             .await?;
-            rows.iter()
-                .map(|r| {
-                    Ok(TokenRow {
-                        jti: r.try_get(0)?,
-                        name: r.try_get(1)?,
-                        subject: r.try_get(2)?,
-                        alg: r.try_get(3)?,
-                        parent_jti: r.try_get(4)?,
-                        expires_at: r.try_get(5)?,
-                        revoked: r.try_get::<i64, _>(6)? != 0,
-                        created_at: r.try_get(7)?,
-                    })
-                })
-                .collect()
+            rows.iter().map(parse_sqlite_row).collect()
         }
-        DbPool::Postgres(pool) => {
+        (DbPool::Sqlite(pool), Some(sub)) => {
             let rows = sqlx::query(
-                "SELECT jti, name, subject, alg, parent_jti, expires_at, revoked, created_at
+                "SELECT jti, name, subject, alg, parent_jti, permissions_json, expires_at, revoked, created_at
+                 FROM tokens WHERE subject = ?1 ORDER BY created_at DESC LIMIT ?2",
+            )
+            .bind(sub)
+            .bind(TOKENS_LIST_LIMIT)
+            .fetch_all(pool)
+            .await?;
+            rows.iter().map(parse_sqlite_row).collect()
+        }
+        (DbPool::Postgres(pool), None) => {
+            let rows = sqlx::query(
+                "SELECT jti, name, subject, alg, parent_jti, permissions_json, expires_at, revoked, created_at
                  FROM tokens ORDER BY created_at DESC LIMIT $1",
             )
             .bind(TOKENS_LIST_LIMIT)
             .fetch_all(pool)
             .await?;
-            rows.iter()
-                .map(|r| {
-                    Ok(TokenRow {
-                        jti: r.try_get(0)?,
-                        name: r.try_get(1)?,
-                        subject: r.try_get(2)?,
-                        alg: r.try_get(3)?,
-                        parent_jti: r.try_get(4)?,
-                        expires_at: r.try_get(5)?,
-                        revoked: r.try_get(6)?,
-                        created_at: r.try_get(7)?,
-                    })
-                })
-                .collect()
+            rows.iter().map(parse_pg_row).collect()
+        }
+        (DbPool::Postgres(pool), Some(sub)) => {
+            let rows = sqlx::query(
+                "SELECT jti, name, subject, alg, parent_jti, permissions_json, expires_at, revoked, created_at
+                 FROM tokens WHERE subject = $1 ORDER BY created_at DESC LIMIT $2",
+            )
+            .bind(sub)
+            .bind(TOKENS_LIST_LIMIT)
+            .fetch_all(pool)
+            .await?;
+            rows.iter().map(parse_pg_row).collect()
         }
     }
+}
+
+fn parse_scope(perms_json: Option<String>) -> Result<Option<StoredScope>> {
+    perms_json
+        .filter(|s| !s.trim().is_empty())
+        .map(|raw| Ok(serde_json::from_str(&raw)?))
+        .transpose()
+}
+
+fn parse_sqlite_row(r: &sqlx::sqlite::SqliteRow) -> Result<TokenRow> {
+    let perms_json: Option<String> = r.try_get(5)?;
+    Ok(TokenRow {
+        jti: r.try_get(0)?,
+        name: r.try_get(1)?,
+        subject: r.try_get(2)?,
+        alg: r.try_get(3)?,
+        parent_jti: r.try_get(4)?,
+        scope: parse_scope(perms_json)?,
+        expires_at: r.try_get(6)?,
+        revoked: r.try_get::<i64, _>(7)? != 0,
+        created_at: r.try_get(8)?,
+    })
+}
+
+fn parse_pg_row(r: &sqlx::postgres::PgRow) -> Result<TokenRow> {
+    let perms_json: Option<String> = r.try_get(5)?;
+    Ok(TokenRow {
+        jti: r.try_get(0)?,
+        name: r.try_get(1)?,
+        subject: r.try_get(2)?,
+        alg: r.try_get(3)?,
+        parent_jti: r.try_get(4)?,
+        scope: parse_scope(perms_json)?,
+        expires_at: r.try_get(6)?,
+        revoked: r.try_get(7)?,
+        created_at: r.try_get(8)?,
+    })
 }

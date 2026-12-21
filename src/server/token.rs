@@ -51,11 +51,23 @@ pub struct Claims {
     pub aud: Option<Audience>,
     pub jti: String,
     pub admin: bool,
+    pub groups: Vec<String>,
     pub access: SiloAccess,
 }
 
 impl From<oath::token::Claims> for Claims {
     fn from(c: oath::token::Claims) -> Self {
+        let groups = c
+            .servworks
+            .extra
+            .get("groups")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
         Self {
             sub: c.sub,
             exp: c.exp,
@@ -65,6 +77,7 @@ impl From<oath::token::Claims> for Claims {
             aud: c.aud,
             jti: c.jti,
             admin: c.servworks.admin,
+            groups,
             access: c.servworks.silo.unwrap_or_default(),
         }
     }

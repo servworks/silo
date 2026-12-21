@@ -1,6 +1,7 @@
 use std::{
     io::Write,
     net::SocketAddr,
+    path::Path,
     process::{Command, Stdio},
     time::Duration,
 };
@@ -20,34 +21,59 @@ fn silo_bin() -> &'static str {
     env!("CARGO_BIN_EXE_silo")
 }
 
-fn run_silo(cfg_path: &std::path::Path, args: &[&str], stdin_data: Option<&str>) -> String {
-    let mut cmd = Command::new(silo_bin());
-    cmd.env("SILO_CONFIG", cfg_path)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if stdin_data.is_some() {
-        cmd.stdin(Stdio::piped());
+struct CliEnv {
+    cfg_dir: std::path::PathBuf,
+    state_dir: std::path::PathBuf,
+    runtime_dir: std::path::PathBuf,
+    cfg_path: std::path::PathBuf,
+}
+
+impl CliEnv {
+    fn new(root: &Path) -> Self {
+        let cfg_dir = root.join("xdg_config");
+        let state_dir = root.join("xdg_state");
+        let runtime_dir = root.join("xdg_runtime");
+        let cfg_path = cfg_dir.join("silo/config.toml");
+        Self {
+            cfg_dir,
+            state_dir,
+            runtime_dir,
+            cfg_path,
+        }
     }
-    let mut child = cmd.spawn().expect("spawn silo binary");
-    if let Some(data) = stdin_data {
-        child
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(data.as_bytes())
-            .unwrap();
+
+    fn run(&self, args: &[&str], stdin_data: Option<&str>) -> String {
+        let mut cmd = Command::new(silo_bin());
+        cmd.env("XDG_CONFIG_HOME", &self.cfg_dir)
+            .env("XDG_STATE_HOME", &self.state_dir)
+            .env("XDG_RUNTIME_DIR", &self.runtime_dir)
+            .env("SILO_CONFIG", &self.cfg_path)
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if stdin_data.is_some() {
+            cmd.stdin(Stdio::piped());
+        }
+        let mut child = cmd.spawn().expect("spawn silo binary");
+        if let Some(data) = stdin_data {
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(data.as_bytes())
+                .unwrap();
+        }
+        let out = child.wait_with_output().expect("wait silo");
+        assert!(
+            out.status.success(),
+            "silo {:?} failed ({:?})\nstdout: {}\nstderr: {}",
+            args,
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        String::from_utf8(out.stdout).expect("utf8 stdout")
     }
-    let out = child.wait_with_output().expect("wait silo");
-    assert!(
-        out.status.success(),
-        "silo {:?} failed ({:?})\nstdout: {}\nstderr: {}",
-        args,
-        out.status.code(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
-    );
-    String::from_utf8(out.stdout).expect("utf8 stdout")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -134,21 +160,35 @@ async fn cli_end_to_end_auth_keys_and_object_ops() {
     });
 
     let base = format!("http://{addr}");
-    let cli_cfg = dir.path().join("client/config.toml");
+    let cli = CliEnv::new(dir.path());
 
-    // 1. Login via stdin token, switch profile, and verify whoami.
-    run_silo(
-        &cli_cfg,
-        &["login", "local", &base, "-", "--set-default"],
+    // 1. Login via stdin token, switch profile, verify whoami, and verify zero secrets in XDG_CONFIG_HOME.
+    cli.run(
+        &["auth", "login", "local", &base, "-", "--set-default"],
         Some(&format!("{admin_jwt}\n")),
     );
-    run_silo(&cli_cfg, &["use", "local"], None);
-    let whoami_out = run_silo(&cli_cfg, &["whoami"], None);
+    let cfg_raw = std::fs::read_to_string(&cli.cfg_path).unwrap();
+    assert!(
+        !cfg_raw.contains(&admin_jwt),
+        "config.toml must never contain bearer tokens"
+    );
+    assert!(cli.state_dir.join("oath/tokens.toml").exists());
+
+    cli.run(&["auth", "profile", "use", "local"], None);
+    let whoami_out = cli.run(&["--json", "auth", "whoami"], None);
     let whoami: Value = serde_json::from_str(&whoami_out).unwrap();
     assert_eq!(whoami["sub"], "cli-admin");
     assert_eq!(whoami["admin"], true);
+    assert_eq!(whoami["jti"], claims.jti);
+    assert_eq!(whoami["exp"], claims.exp);
+    assert_eq!(whoami["service"], "silo");
+    assert!(whoami["groups"].is_array());
 
-    // 2. Register an SSH key, verify `login --ssh`, list & revoke SSH key.
+    // Hidden top-level whoami shortcut also works.
+    let whoami_short: Value = serde_json::from_str(&cli.run(&["--json", "whoami"], None)).unwrap();
+    assert_eq!(whoami_short["sub"], "cli-admin");
+
+    // 2. Register an SSH key, verify `auth login --ssh`, list & revoke SSH key.
     let ssh_key_path = dir.path().join("id_ed25519");
     let status = Command::new("ssh-keygen")
         .args(["-t", "ed25519", "-N", "", "-f"])
@@ -157,19 +197,25 @@ async fn cli_end_to_end_auth_keys_and_object_ops() {
         .expect("ssh-keygen");
     assert!(status.success());
     let pub_path = dir.path().join("id_ed25519.pub");
-    let add_out = run_silo(
-        &cli_cfg,
-        &["ssh-key", "add", "laptop", pub_path.to_str().unwrap()],
+    let add_out = cli.run(
+        &[
+            "--json",
+            "auth",
+            "ssh-key",
+            "add",
+            "laptop",
+            pub_path.to_str().unwrap(),
+        ],
         None,
     );
     let added: Value = serde_json::from_str(&add_out).unwrap();
     let ssh_id = added["id"].as_str().unwrap().to_owned();
-    let list_ssh = run_silo(&cli_cfg, &["ssh-key", "list"], None);
+    let list_ssh = cli.run(&["auth", "ssh-key", "ls"], None);
     assert!(list_ssh.contains(&ssh_id));
 
-    run_silo(
-        &cli_cfg,
+    cli.run(
         &[
+            "auth",
             "login",
             "ssh-prof",
             &base,
@@ -179,30 +225,30 @@ async fn cli_end_to_end_auth_keys_and_object_ops() {
         ],
         None,
     );
-    let ssh_who: Value = serde_json::from_str(&run_silo(
-        &cli_cfg,
-        &["--server", "ssh-prof", "whoami"],
-        None,
-    ))
-    .unwrap();
+    let ssh_who: Value =
+        serde_json::from_str(&cli.run(&["--json", "--server", "ssh-prof", "auth", "whoami"], None))
+            .unwrap();
     assert_eq!(ssh_who["sub"], "cli-admin");
-    run_silo(&cli_cfg, &["ssh-key", "revoke", &ssh_id], None);
+    cli.run(&["auth", "ssh-key", "rm", &ssh_id], None);
 
     // 3. Long-lived S3 key lifecycle + ephemeral STS creds.
-    let key_json: Value = serde_json::from_str(&run_silo(
-        &cli_cfg,
-        &["key", "create", "ci-key", "--bucket", "cli-test:r,w,d,a"],
+    let key_json: Value = serde_json::from_str(&cli.run(
+        &[
+            "--json",
+            "auth",
+            "s3-key",
+            "create",
+            "ci-key",
+            "--bucket",
+            "cli-test:r,w,d,a",
+        ],
         None,
     ))
     .unwrap();
     let ak = key_json["access_key_id"].as_str().unwrap().to_owned();
-    assert!(run_silo(&cli_cfg, &["key", "list"], None).contains(&ak));
-    let creds_json: Value = serde_json::from_str(&run_silo(
-        &cli_cfg,
-        &["creds", "--ttl", "10m", "--format", "json"],
-        None,
-    ))
-    .unwrap();
+    assert!(cli.run(&["auth", "s3-key", "ls"], None).contains(&ak));
+    let creds_json: Value =
+        serde_json::from_str(&cli.run(&["--json", "auth", "creds", "--ttl", "10m"], None)).unwrap();
     assert!(
         creds_json["access_key_id"]
             .as_str()
@@ -210,18 +256,27 @@ async fn cli_end_to_end_auth_keys_and_object_ops() {
             .starts_with("SILT")
     );
 
-    // 4. Bucket + Object CLI ops: mb, ls, cp (up & down), stat, presign, bucket, rm, rb.
-    run_silo(&cli_cfg, &["mb", "cli-test"], None);
-    assert!(run_silo(&cli_cfg, &["ls"], None).contains("s3://cli-test"));
+    // 4. Bucket + Object CLI ops: create, ls (control-plane), cp, stat, presign, public, quota, rm.
+    cli.run(&["bucket", "create", "cli-test"], None);
+    let bucket_ls: Value =
+        serde_json::from_str(&cli.run(&["--json", "bucket", "ls"], None)).unwrap();
+    assert!(
+        bucket_ls["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["name"] == "cli-test")
+    );
+    assert!(cli.run(&["object", "ls"], None).contains("s3://cli-test"));
 
     let upload_src = dir.path().join("upload.bin");
     let download_dst = dir.path().join("download.bin");
     let payload: Vec<u8> = (0..(1500 * 1024 + 7)).map(|i| (i % 239) as u8).collect();
     std::fs::write(&upload_src, &payload).unwrap();
 
-    run_silo(
-        &cli_cfg,
+    cli.run(
         &[
+            "object",
             "cp",
             upload_src.to_str().unwrap(),
             "s3://cli-test/dir/blob.bin",
@@ -229,16 +284,19 @@ async fn cli_end_to_end_auth_keys_and_object_ops() {
         None,
     );
     assert!(
-        run_silo(&cli_cfg, &["ls", "s3://cli-test/dir/"], None)
+        cli.run(&["object", "ls", "s3://cli-test/dir/"], None)
             .contains("s3://cli-test/dir/blob.bin")
     );
-    let stat_out = run_silo(&cli_cfg, &["stat", "s3://cli-test/dir/blob.bin"], None);
+    let stat_out = cli.run(
+        &["--json", "object", "stat", "s3://cli-test/dir/blob.bin"],
+        None,
+    );
     let stat_val: Value = serde_json::from_str(&stat_out).unwrap();
     assert_eq!(stat_val["content_length"], payload.len().to_string());
 
-    run_silo(
-        &cli_cfg,
+    cli.run(
         &[
+            "object",
             "cp",
             "s3://cli-test/dir/blob.bin",
             download_dst.to_str().unwrap(),
@@ -247,37 +305,53 @@ async fn cli_end_to_end_auth_keys_and_object_ops() {
     );
     assert_eq!(std::fs::read(&download_dst).unwrap(), payload);
 
-    // Presigned URL generated by `silo presign` works over plain HTTP GET.
-    let presigned = run_silo(
-        &cli_cfg,
-        &["presign", "s3://cli-test/dir/blob.bin", "--ttl", "5m"],
-        None,
-    )
-    .trim()
-    .to_owned();
+    // Presigned URL generated by `silo object presign` works over plain HTTP GET.
+    let presigned = cli
+        .run(
+            &[
+                "object",
+                "presign",
+                "s3://cli-test/dir/blob.bin",
+                "--ttl",
+                "5m",
+            ],
+            None,
+        )
+        .trim()
+        .to_owned();
     let fetched = reqwest::get(&presigned).await.unwrap();
     assert_eq!(fetched.status(), reqwest::StatusCode::OK);
     assert_eq!(fetched.bytes().await.unwrap().as_ref(), payload.as_slice());
 
     // Bucket policy & quota subcommands.
-    run_silo(
-        &cli_cfg,
-        &["bucket", "set-public", "cli-test", "true"],
-        None,
-    );
-    run_silo(&cli_cfg, &["bucket", "quota", "cli-test", "10485760"], None);
+    cli.run(&["bucket", "public", "cli-test", "true"], None);
+    cli.run(&["bucket", "quota", "cli-test", "10485760"], None);
     let binfo: Value =
-        serde_json::from_str(&run_silo(&cli_cfg, &["bucket", "info", "cli-test"], None)).unwrap();
+        serde_json::from_str(&cli.run(&["--json", "bucket", "show", "cli-test"], None)).unwrap();
     assert_eq!(binfo["public_read"], true);
     assert_eq!(binfo["quota_bytes"], 10_485_760);
     assert_eq!(binfo["used_bytes"].as_u64(), Some(payload.len() as u64));
-    run_silo(&cli_cfg, &["bucket", "quota", "cli-test", "none"], None);
+    cli.run(&["bucket", "quota", "cli-test", "none"], None);
     let binfo2: Value =
-        serde_json::from_str(&run_silo(&cli_cfg, &["bucket", "info", "cli-test"], None)).unwrap();
+        serde_json::from_str(&cli.run(&["--json", "bucket", "show", "cli-test"], None)).unwrap();
     assert!(binfo2["quota_bytes"].is_null());
 
-    // Cleanup via CLI rm + rb + key revoke.
-    run_silo(&cli_cfg, &["rm", "s3://cli-test/dir/blob.bin"], None);
-    run_silo(&cli_cfg, &["rb", "cli-test"], None);
-    run_silo(&cli_cfg, &["key", "revoke", &ak], None);
+    // System ops: heal, topology, health, schema.
+    let heal_val: Value =
+        serde_json::from_str(&cli.run(&["--json", "system", "heal"], None)).unwrap();
+    assert_eq!(heal_val["backend"], "ecstore");
+    let topo_val: Value =
+        serde_json::from_str(&cli.run(&["--json", "system", "topology"], None)).unwrap();
+    assert_eq!(topo_val["total_drives"], 4);
+    let health_val: Value =
+        serde_json::from_str(&cli.run(&["--json", "system", "health"], None)).unwrap();
+    assert_eq!(health_val["healthz"]["status"], "ok");
+    let schema_val: Value = serde_json::from_str(&cli.run(&["system", "schema"], None)).unwrap();
+    assert_eq!(schema_val["openapi"], "3.1.0");
+    assert!(schema_val["paths"]["/api/v1/tokens"].is_object());
+
+    // Cleanup via CLI object rm + bucket rm + s3-key rm.
+    cli.run(&["object", "rm", "s3://cli-test/dir/blob.bin"], None);
+    cli.run(&["bucket", "rm", "cli-test"], None);
+    cli.run(&["auth", "s3-key", "rm", &ak], None);
 }

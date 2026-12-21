@@ -1,7 +1,13 @@
-use std::{path::PathBuf, time::Duration};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, anyhow};
 use clap::Subcommand;
+use oath::cli::{GlobalArgs, Table, emit_output, print_kv};
+use serde_json::json;
 use zeroize::Zeroizing;
 
 use crate::{
@@ -9,7 +15,7 @@ use crate::{
     server::{
         config::Config,
         crypto::generate_kek_b64,
-        db::{DbPool, tokens},
+        db::{DbPool, ssh_keys::StoredScope, tokens},
         storage::StorageBackend,
         token::{
             SiloAccessExt, TokenAlg, generate_hs512_key_b64, generate_mldsa65_seed_and_pk_b64,
@@ -72,8 +78,10 @@ pub enum TokenAdminCommand {
         name: String,
     },
     /// List recorded tokens in the ledger
-    List,
+    #[command(alias = "list")]
+    Ls,
     /// Revoke a token by jti (upserts tombstone if minted externally)
+    #[command(aliases = ["rm", "delete", "remove"])]
     Revoke { jti: String },
 }
 
@@ -92,25 +100,33 @@ pub enum DbAdminCommand {
     Migrate,
 }
 
-pub async fn run(config_path: Option<PathBuf>, cmd: AdminCommand) -> Result<()> {
+pub fn pubkey_path_for(secret_path: &Path) -> PathBuf {
+    let mut os: OsString = secret_path.as_os_str().to_os_string();
+    os.push(".pub");
+    PathBuf::from(os)
+}
+
+pub async fn run(global: &GlobalArgs, cmd: AdminCommand) -> Result<()> {
     match cmd {
         AdminCommand::Token {
             command: TokenAdminCommand::Keygen { alg, out },
         } => {
-            run_token_keygen(alg, out)?;
+            run_token_keygen(global, alg, out)?;
             return Ok(());
         }
         AdminCommand::Kek {
             command: KekAdminCommand::Keygen { out },
         } => {
             let kek = Zeroizing::new(generate_kek_b64());
-            write_secret_or_stdout(out.as_deref(), &kek)?;
+            write_secret_or_stdout(global, "AES-256-GCM-KEK", out.as_deref(), &kek)?;
             return Ok(());
         }
         _ => {}
     }
 
-    let path = config_path
+    let path = global
+        .config
+        .clone()
         .or_else(|| std::env::var_os("SILO_SERVER_CONFIG").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("server.toml"));
     let cfg = Config::load(&path)?;
@@ -134,29 +150,69 @@ pub async fn run(config_path: Option<PathBuf>, cmd: AdminCommand) -> Result<()> 
                 let access =
                     parse_access_specs(&buckets, &prefixes, create_bucket)?.unwrap_or_default();
                 access.validate()?;
+                let scope = StoredScope {
+                    admin,
+                    access: access.clone(),
+                };
                 let (encoded, claims, used_alg) =
                     verifier.issue(sub.clone(), ttl, admin, access, alg)?;
                 let exp = i64::try_from(claims.exp).context("token expiry overflow")?;
                 let db = DbPool::connect(&cfg.database.url).await?;
-                tokens::insert(&db, &claims.jti, &name, &sub, used_alg.as_str(), exp).await?;
-                println!("{encoded}");
-                eprintln!(
-                    "jti={} sub={} alg={} expires_at={}",
-                    claims.jti, sub, used_alg, claims.exp
-                );
-                Ok(())
+                tokens::insert_with_parent_and_scope(
+                    &db,
+                    &claims.jti,
+                    &name,
+                    &sub,
+                    used_alg.as_str(),
+                    exp,
+                    None,
+                    Some(&scope),
+                )
+                .await?;
+                let out = json!({
+                    "token": encoded,
+                    "jti": claims.jti,
+                    "name": name,
+                    "sub": sub,
+                    "alg": used_alg.as_str(),
+                    "admin": admin,
+                    "expires_at": claims.exp,
+                });
+                emit_output(global, &out, |_| {
+                    println!("{encoded}");
+                    eprintln!(
+                        "jti={} sub={} alg={} expires_at={}",
+                        claims.jti, sub, used_alg, claims.exp
+                    );
+                })
             }
-            TokenAdminCommand::List => {
+            TokenAdminCommand::Ls => {
                 let db = DbPool::connect(&cfg.database.url).await?;
                 let rows = tokens::list(&db).await?;
-                println!("{}", serde_json::to_string_pretty(&rows)?);
-                Ok(())
+                let out = json!({ "tokens": rows });
+                emit_output(global, &out, |fmt| {
+                    let mut t =
+                        Table::new(&["JTI", "SUBJECT", "NAME", "ALG", "EXPIRES", "REVOKED"]);
+                    for row in &rows {
+                        t.row([
+                            row.jti.as_str(),
+                            row.subject.as_str(),
+                            row.name.as_str(),
+                            row.alg.as_str(),
+                            &row.expires_at.to_string(),
+                            if row.revoked { "yes" } else { "no" },
+                        ]);
+                    }
+                    t.print(fmt);
+                })
             }
             TokenAdminCommand::Revoke { jti } => {
                 let db = DbPool::connect(&cfg.database.url).await?;
                 tokens::revoke(&db, &jti).await?;
-                eprintln!("Revoked token jti={jti}");
-                Ok(())
+                let out = json!({ "revoked": jti });
+                emit_output(global, &out, |fmt| {
+                    print_kv(&[("Revoked", jti.clone())], fmt);
+                })
             }
         },
         AdminCommand::Kek { .. } => unreachable!(),
@@ -164,54 +220,107 @@ pub async fn run(config_path: Option<PathBuf>, cmd: AdminCommand) -> Result<()> 
             command: DbAdminCommand::Migrate,
         } => {
             let _ = DbPool::connect(&cfg.database.url).await?;
-            eprintln!("Database migrations applied");
-            Ok(())
+            let out = json!({ "status": "ok", "migrated": true });
+            emit_output(global, &out, |fmt| {
+                print_kv(&[("Status", "Database migrations applied".into())], fmt);
+            })
         }
         AdminCommand::Heal { prefix } => {
             let storage = StorageBackend::open(&cfg.storage, &cfg.region)?;
             let report = storage.heal(prefix.as_deref()).await?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
-            Ok(())
+            emit_output(global, &report, |fmt| {
+                print_kv(
+                    &[
+                        ("Backend", report.backend.clone()),
+                        ("Objects Scanned", report.objects_scanned.to_string()),
+                        ("Objects Healed", report.objects_healed.to_string()),
+                        ("Shards Repaired", report.shards_repaired.to_string()),
+                        ("Objects Failed", report.objects_failed.to_string()),
+                    ],
+                    fmt,
+                );
+            })
         }
         AdminCommand::Topology => {
             let storage = StorageBackend::open(&cfg.storage, &cfg.region)?;
             let topo = storage.topology().await;
-            println!("{}", serde_json::to_string_pretty(&topo)?);
-            Ok(())
+            emit_output(global, &topo, |fmt| {
+                print_kv(
+                    &[
+                        ("Backend", topo.backend.clone()),
+                        (
+                            "Shards",
+                            format!("{} data / {} parity", topo.data_shards, topo.parity_shards),
+                        ),
+                        (
+                            "Drives",
+                            format!("{}/{} online", topo.online_drives, topo.total_drives),
+                        ),
+                    ],
+                    fmt,
+                );
+                let mut t = Table::new(&["INDEX", "PATH", "ONLINE", "WRITABLE"]);
+                for d in &topo.drives {
+                    t.row([
+                        d.index.to_string(),
+                        d.path.clone(),
+                        d.online.to_string(),
+                        d.writable.to_string(),
+                    ]);
+                }
+                t.print(fmt);
+            })
         }
     }
 }
 
-fn run_token_keygen(alg: TokenAlg, out: Option<PathBuf>) -> Result<()> {
+fn run_token_keygen(global: &GlobalArgs, alg: TokenAlg, out: Option<PathBuf>) -> Result<()> {
     match alg {
         TokenAlg::Hs512 => {
             let key = Zeroizing::new(generate_hs512_key_b64());
-            write_secret_or_stdout(out.as_deref(), &key)
+            write_secret_or_stdout(global, "HS512", out.as_deref(), &key)
         }
         TokenAlg::MlDsa65 => {
             let (seed, pk) = generate_mldsa65_seed_and_pk_b64();
             let seed = Zeroizing::new(seed);
             if let Some(ref path) = out {
                 write_secret_file(path, &seed)?;
-                let pub_path = path.with_extension("pub");
+                let pub_path = pubkey_path_for(path);
                 std::fs::write(&pub_path, format!("{pk}\n"))
                     .with_context(|| format!("writing pubkey {}", pub_path.display()))?;
-                eprintln!(
-                    "Wrote private seed to {} and public key to {}",
-                    path.display(),
-                    pub_path.display()
-                );
+                let payload = json!({
+                    "alg": "ML-DSA-65",
+                    "path": path.display().to_string(),
+                    "public_key_path": pub_path.display().to_string(),
+                    "public_key": pk,
+                });
+                emit_output(global, &payload, |fmt| {
+                    print_kv(
+                        &[
+                            ("Alg", "ML-DSA-65".into()),
+                            ("Private Seed", path.display().to_string()),
+                            ("Public Key", pub_path.display().to_string()),
+                        ],
+                        fmt,
+                    );
+                })
             } else {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "alg": "ML-DSA-65",
-                        "seed": seed.as_str(),
-                        "public_key": pk,
-                    }))?
-                );
+                let payload = json!({
+                    "alg": "ML-DSA-65",
+                    "seed": seed.as_str(),
+                    "public_key": pk,
+                });
+                emit_output(global, &payload, |fmt| {
+                    print_kv(
+                        &[
+                            ("Alg", "ML-DSA-65".into()),
+                            ("Seed", seed.as_str().to_owned()),
+                            ("Public Key", pk.clone()),
+                        ],
+                        fmt,
+                    );
+                })
             }
-            Ok(())
         }
         TokenAlg::Hs256 => {
             anyhow::bail!("HS256 is legacy verify-only; generate HS512 or ML-DSA-65 keys instead")
@@ -219,27 +328,48 @@ fn run_token_keygen(alg: TokenAlg, out: Option<PathBuf>) -> Result<()> {
     }
 }
 
-fn write_secret_or_stdout(out: Option<&std::path::Path>, content: &str) -> Result<()> {
+fn write_secret_or_stdout(
+    global: &GlobalArgs,
+    alg: &str,
+    out: Option<&Path>,
+    content: &str,
+) -> Result<()> {
     match out {
         Some(path) => {
             write_secret_file(path, content)?;
-            eprintln!("Wrote secret to {}", path.display());
-            Ok(())
+            let payload = json!({
+                "alg": alg,
+                "path": path.display().to_string(),
+            });
+            emit_output(global, &payload, |fmt| {
+                print_kv(
+                    &[
+                        ("Alg", alg.to_owned()),
+                        ("Path", path.display().to_string()),
+                    ],
+                    fmt,
+                );
+            })
         }
         None => {
-            println!("{content}");
-            Ok(())
+            let payload = json!({
+                "alg": alg,
+                "key": content,
+            });
+            emit_output(global, &payload, |_| {
+                println!("{content}");
+            })
         }
     }
 }
 
-fn write_secret_file(path: &std::path::Path, content: &str) -> Result<()> {
+fn write_secret_file(path: &Path, content: &str) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
+        .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
     let mut tmp = tempfile::Builder::new()
         .prefix(".silo-secret-")
@@ -252,4 +382,25 @@ fn write_secret_file(path: &std::path::Path, content: &str) -> Result<()> {
     tmp.persist(path)
         .map_err(|e| anyhow!("persisting secret file {}: {}", path.display(), e.error))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pubkey_path_appends_pub_without_clobbering_extension() {
+        assert_eq!(
+            pubkey_path_for(Path::new("/tmp/silo.mldsa65.key")),
+            PathBuf::from("/tmp/silo.mldsa65.key.pub")
+        );
+        assert_eq!(
+            pubkey_path_for(Path::new("/tmp/mldsa65")),
+            PathBuf::from("/tmp/mldsa65.pub")
+        );
+        assert_eq!(
+            pubkey_path_for(Path::new("/tmp/key.pub")),
+            PathBuf::from("/tmp/key.pub.pub")
+        );
+    }
 }

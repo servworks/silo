@@ -14,9 +14,68 @@ pub use oath::proxy::{parse_bearer_header, resolve_client_ip};
 use crate::server::{
     AppState,
     api::ApiError,
-    db::tokens::{self, JtiStatus},
-    token::{Claims, S3Permission, SiloAccess, SiloAccessExt},
+    db::{
+        ssh_keys::StoredScope,
+        tokens::{self, JtiStatus},
+    },
+    token::{Claims, S3Permission, ServworksClaims, SiloAccess, SiloAccessExt},
 };
+
+pub fn resolve_requested_scope(
+    caller_admin: bool,
+    caller_access: &SiloAccess,
+    req_admin: Option<bool>,
+    req_access: Option<SiloAccess>,
+    req_claims: Option<ServworksClaims>,
+) -> Result<StoredScope, ApiError> {
+    let any_explicit = req_admin.is_some() || req_access.is_some() || req_claims.is_some();
+    if !any_explicit {
+        return Ok(StoredScope {
+            admin: caller_admin,
+            access: caller_access.clone(),
+        });
+    }
+
+    let claims_admin = req_claims.as_ref().is_some_and(|c| c.admin);
+    let wants_admin = req_admin.unwrap_or(false) || claims_admin;
+    if wants_admin && !caller_admin {
+        return Err(ApiError::Forbidden(
+            "only admins may grant admin privileges".into(),
+        ));
+    }
+
+    let mut merged_access = SiloAccess::default();
+    let mut has_access_spec = false;
+    if let Some(claims) = req_claims
+        && let Some(silo) = claims.silo
+    {
+        merged_access.merge_or(&silo);
+        has_access_spec = true;
+    }
+    if let Some(acc) = req_access {
+        merged_access.merge_or(&acc);
+        has_access_spec = true;
+    }
+
+    if !has_access_spec && req_admin == Some(false) {
+        merged_access = caller_access.clone();
+    }
+
+    merged_access
+        .validate()
+        .map_err(|e| ApiError::BadRequest(format!("invalid access policy: {e}")))?;
+
+    if !caller_access.subsumes(caller_admin, &merged_access) {
+        return Err(ApiError::Forbidden(
+            "requested permissions exceed caller permissions".into(),
+        ));
+    }
+
+    Ok(StoredScope {
+        admin: wants_admin,
+        access: merged_access,
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthMethod {
@@ -39,6 +98,7 @@ impl AuthMethod {
 pub struct Identity {
     pub sub: String,
     pub admin: bool,
+    pub groups: Vec<String>,
     pub auth_method: AuthMethod,
     pub claims: Option<Claims>,
     pub access: SiloAccess,
@@ -49,6 +109,7 @@ impl Identity {
         Self {
             sub: String::new(),
             admin: false,
+            groups: Vec::new(),
             auth_method: AuthMethod::Anonymous,
             claims: None,
             access: SiloAccess::default(),
@@ -98,6 +159,12 @@ pub async fn authenticate_bearer(state: &AppState, raw_token: &str) -> Result<Id
         .map_err(|_| ApiError::Unauthorized)?;
 
     if !claims.jti.is_empty() {
+        if tokens::is_revoked_chain(&state.db, &claims.jti)
+            .await
+            .map_err(ApiError::Internal)?
+        {
+            return Err(ApiError::Unauthorized);
+        }
         let status = tokens::check_jti(&state.db, &claims.jti)
             .await
             .map_err(ApiError::Internal)?;
@@ -129,6 +196,7 @@ pub async fn authenticate_bearer(state: &AppState, raw_token: &str) -> Result<Id
     Ok(Identity {
         sub: claims.sub.clone(),
         admin: claims.admin,
+        groups: claims.groups.clone(),
         auth_method: AuthMethod::Jwt,
         access: claims.access.clone(),
         claims: Some(claims),
@@ -181,6 +249,7 @@ impl FromRequestParts<AppState> for Identity {
                 return Ok(Identity {
                     sub: pid.sub,
                     admin: pid.admin,
+                    groups: pid.groups,
                     auth_method: AuthMethod::Proxy,
                     claims: None,
                     access: SiloAccess::default(),

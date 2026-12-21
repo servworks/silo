@@ -1,17 +1,22 @@
-use std::{env, path::PathBuf, time::Duration};
+use std::process::ExitCode;
 
-use anyhow::{Result, anyhow};
-use clap::{CommandFactory, Parser, Subcommand};
+use anyhow::Result;
+use clap::{Parser, Subcommand};
 use clap_complete::Shell;
+use oath::cli::{
+    AuthLoginArgs, AuthLogoutArgs, GlobalArgs, Table, emit_output, exit_code_for_error,
+    print_completions, print_kv, run_standard_login, run_standard_logout,
+};
+use reqwest::Method;
+use serde_json::{Value, json};
 use tracing_subscriber::EnvFilter;
 
 use silo::{
     client::{
-        self,
-        key::{CredsFormat, KeyCommand},
-        login::LoginArgs,
-        s3_ops::BucketCommand,
-        ssh_key::SshKeyCommand,
+        config::APP,
+        http::ApiClient,
+        login::{self, AuthCommand, EXPECTED_SSH_NAMESPACE},
+        s3_ops::{self, BucketCommand, ObjectCommand},
     },
     server::{
         admin::{self, AdminCommand},
@@ -27,13 +32,8 @@ use silo::{
     propagate_version = true
 )]
 struct Cli {
-    /// Config file path (server TOML for serve/admin, client config for client commands)
-    #[arg(short = 'f', long = "config", global = true)]
-    config: Option<PathBuf>,
-
-    /// Server profile name override for client commands
-    #[arg(long = "server", global = true)]
-    server: Option<String>,
+    #[command(flatten)]
+    global: GlobalArgs,
 
     #[command(subcommand)]
     command: Command,
@@ -43,189 +43,206 @@ struct Cli {
 enum Command {
     /// Run the silo S3 and control-plane server
     Serve(ServeArgs),
-    /// Server administration utilities
+    /// Local server administration utilities
     Admin {
         #[command(subcommand)]
         command: AdminCommand,
     },
-    /// Authenticate and store a server profile
-    Login {
-        name: String,
-        url: url::Url,
-        #[arg(
-            conflicts_with_all = ["web", "ssh"],
-            help = "Token, or - to read from stdin; SILO_TOKEN used when omitted"
-        )]
-        token: Option<String>,
-        #[arg(
-            long,
-            conflicts_with = "ssh",
-            help = "Sign in via browser redirect flow"
-        )]
-        web: bool,
-        #[arg(
-            long,
-            conflicts_with = "web",
-            help = "Sign in using a registered SSH key"
-        )]
-        ssh: bool,
-        #[arg(long, requires = "ssh", help = "Path to SSH private key identity")]
-        identity: Option<PathBuf>,
-        #[arg(long, help = "Allow plain HTTP to a non-loopback host")]
-        insecure_http: bool,
-        #[arg(long, help = "Optional issuer URL for shared oath CLI session cache")]
-        issuer: Option<String>,
-        #[arg(long, help = "Set this server profile as the default")]
-        set_default: bool,
-    },
-    /// Switch the default server profile
-    Use { name: String },
-    /// Show the authenticated identity on the selected server
-    Whoami,
-    /// Manage registered SSH keys for `silo login --ssh`
-    SshKey {
+    /// Authentication, profiles, tokens, SSH keys, S3 keys, and STS credentials
+    Auth {
         #[command(subcommand)]
-        command: SshKeyCommand,
+        command: AuthCommand,
     },
-    /// Manage long-lived S3 access keys
-    Key {
-        #[command(subcommand)]
-        command: KeyCommand,
-    },
-    /// Mint ephemeral STS-style S3 SigV4 credentials from current PQ JWS session
-    Creds {
-        #[arg(long, value_parser = humantime::parse_duration)]
-        ttl: Option<Duration>,
-        #[arg(long, value_enum, default_value = "json")]
-        format: CredsFormat,
-    },
-    /// Create a bucket
-    Mb { bucket: String },
-    /// Remove a bucket
-    Rb {
-        bucket: String,
-        #[arg(long)]
-        force: bool,
-    },
-    /// List buckets or objects under s3://<bucket>[/<prefix>]
-    Ls { target: Option<String> },
-    /// Copy between local files and s3:// URIs
-    Cp { src: String, dst: String },
-    /// Remove an object or prefix (with --recursive)
-    Rm {
-        uri: String,
-        #[arg(long)]
-        recursive: bool,
-    },
-    /// Inspect bucket or object metadata
-    Stat { uri: String },
-    /// Generate a SigV4 presigned URL for an object
-    Presign {
-        uri: String,
-        #[arg(long, default_value = "GET")]
-        method: String,
-        #[arg(long, default_value = "1h", value_parser = humantime::parse_duration)]
-        ttl: Duration,
-    },
-    /// Manage bucket policies and quotas
+    /// Manage S3 buckets, metadata, public read, and quotas
     Bucket {
         #[command(subcommand)]
         command: BucketCommand,
     },
+    /// Manage S3 objects (list, stat, copy, delete, presign)
+    Object {
+        #[command(subcommand)]
+        command: ObjectCommand,
+    },
+    /// System operations, diagnostics, OpenAPI schema, and shell completions
+    System {
+        #[command(subcommand)]
+        command: SystemCommand,
+    },
+    #[command(hide = true)]
+    Login(AuthLoginArgs),
+    #[command(hide = true)]
+    Logout(AuthLogoutArgs),
+    #[command(hide = true)]
+    Whoami,
+    #[command(name = "gen-completions", hide = true)]
+    GenCompletions { shell: Shell },
+}
+
+#[derive(Debug, Subcommand)]
+enum SystemCommand {
+    /// Trigger remote storage scrub and erasure heal (POST /api/v1/admin/heal)
+    Heal {
+        /// Optional bucket prefix filter
+        prefix: Option<String>,
+    },
+    /// Inspect remote storage drive topology (GET /api/v1/admin/topology)
+    Topology,
+    /// Check server health (/healthz and /readyz)
+    Health,
+    /// Fetch OpenAPI 3.1 schema (/api/v1/schema)
+    Schema,
+    /// Generate shell completions
+    Completions { shell: Shell },
+}
+
+async fn run(cli: Cli) -> Result<()> {
+    if let Command::GenCompletions { shell }
+    | Command::System {
+        command: SystemCommand::Completions { shell },
+    } = cli.command
+    {
+        print_completions::<Cli>("silo", shell);
+        return Ok(());
+    }
+
+    init_tracing(matches!(cli.command, Command::Serve(_)));
+    let g = &cli.global;
+
+    match cli.command {
+        Command::Serve(args) => serve::run(g.config.clone(), args).await,
+        Command::Admin { command } => admin::run(g, command).await,
+        Command::Auth { command } => login::run_auth(g, command).await,
+        Command::Bucket { command } => {
+            let api = ApiClient::from_global(g).await?;
+            s3_ops::run_bucket(&api, g, command).await
+        }
+        Command::Object { command } => {
+            let api = ApiClient::from_global(g).await?;
+            s3_ops::run_object(&api, g, command).await
+        }
+        Command::System { command } => match command {
+            SystemCommand::Heal { prefix } => {
+                let api = ApiClient::from_global(g).await?;
+                let body = match prefix {
+                    Some(p) => json!({ "prefix": p }),
+                    None => json!({}),
+                };
+                let val = api
+                    .api_json(Method::POST, &["admin", "heal"], &[], Some(body))
+                    .await?;
+                emit_output(g, &val, |fmt| {
+                    print_kv(
+                        &[
+                            ("Backend", val["backend"].as_str().unwrap_or("-").to_owned()),
+                            ("Objects Scanned", val["objects_scanned"].to_string()),
+                            ("Objects Healed", val["objects_healed"].to_string()),
+                            ("Shards Repaired", val["shards_repaired"].to_string()),
+                            ("Objects Failed", val["objects_failed"].to_string()),
+                        ],
+                        fmt,
+                    );
+                })
+            }
+            SystemCommand::Topology => {
+                let api = ApiClient::from_global(g).await?;
+                let val = api
+                    .api_json(Method::GET, &["admin", "topology"], &[], None)
+                    .await?;
+                emit_output(g, &val, |fmt| {
+                    print_kv(
+                        &[
+                            ("Backend", val["backend"].as_str().unwrap_or("-").to_owned()),
+                            (
+                                "Shards",
+                                format!(
+                                    "{} data / {} parity",
+                                    val["data_shards"], val["parity_shards"]
+                                ),
+                            ),
+                            (
+                                "Drives",
+                                format!("{}/{} online", val["online_drives"], val["total_drives"]),
+                            ),
+                        ],
+                        fmt,
+                    );
+                    let mut t = Table::new(&["INDEX", "PATH", "ONLINE", "WRITABLE"]);
+                    if let Some(arr) = val.get("drives").and_then(Value::as_array) {
+                        for d in arr {
+                            let idx = d["index"].to_string();
+                            t.row([
+                                idx.as_str(),
+                                d["path"].as_str().unwrap_or("-"),
+                                if d["online"].as_bool().unwrap_or(false) {
+                                    "true"
+                                } else {
+                                    "false"
+                                },
+                                if d["writable"].as_bool().unwrap_or(false) {
+                                    "true"
+                                } else {
+                                    "false"
+                                },
+                            ]);
+                        }
+                    }
+                    t.print(fmt);
+                })
+            }
+            SystemCommand::Health => {
+                let api = ApiClient::from_global(g).await?;
+                let health = api.get_root_json("/healthz").await?;
+                let ready = api
+                    .get_root_json("/readyz")
+                    .await
+                    .unwrap_or_else(|_| json!({ "status": "degraded" }));
+                let out = json!({ "healthz": health, "readyz": ready });
+                emit_output(g, &out, |fmt| {
+                    print_kv(
+                        &[
+                            (
+                                "Health",
+                                health["status"].as_str().unwrap_or("ok").to_owned(),
+                            ),
+                            (
+                                "Ready",
+                                ready["status"].as_str().unwrap_or("unknown").to_owned(),
+                            ),
+                        ],
+                        fmt,
+                    );
+                })
+            }
+            SystemCommand::Schema => {
+                let api = ApiClient::from_global(g).await?;
+                let val = api.get_root_json("/api/v1/schema").await?;
+                println!("{}", serde_json::to_string_pretty(&val)?);
+                Ok(())
+            }
+            SystemCommand::Completions { .. } => unreachable!(),
+        },
+        Command::Login(args) => {
+            run_standard_login(APP, g, &args, EXPECTED_SSH_NAMESPACE, false).await
+        }
+        Command::Logout(args) => run_standard_logout(APP, g, &args).await,
+        Command::Whoami => {
+            let api = ApiClient::from_global(g).await?;
+            login::run_whoami(&api, g).await
+        }
+        Command::GenCompletions { .. } => unreachable!(),
+    }
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> ExitCode {
     oath::tls::install_pq_crypto_provider();
-
-    if let Some("gen-completions") = env::args().nth(1).as_deref() {
-        return gen_completions(env::args().nth(2));
-    }
-
     let cli = Cli::parse();
-    init_tracing(matches!(cli.command, Command::Serve(_)));
-    match cli.command {
-        Command::Serve(args) => serve::run(cli.config, args).await,
-        Command::Admin { command } => admin::run(cli.config, command).await,
-        Command::Login {
-            name,
-            url,
-            token,
-            web,
-            ssh,
-            identity,
-            insecure_http,
-            issuer,
-            set_default,
-        } => {
-            let cfg_path = client::resolve_config_path(cli.config)?;
-            client::login::run_login(
-                &cfg_path,
-                LoginArgs {
-                    name,
-                    url,
-                    token,
-                    web,
-                    ssh,
-                    identity,
-                    insecure_http,
-                    issuer,
-                    set_default,
-                },
-            )
-            .await
-        }
-        Command::Use { name } => {
-            let cfg_path = client::resolve_config_path(cli.config)?;
-            client::login::run_use(&cfg_path, &name)
-        }
-        Command::Whoami => {
-            let api = client::resolve_client(cli.config, cli.server)?;
-            client::login::run_whoami(&api).await
-        }
-        Command::SshKey { command } => {
-            let api = client::resolve_client(cli.config, cli.server)?;
-            client::ssh_key::run(&api, command).await
-        }
-        Command::Key { command } => {
-            let api = client::resolve_client(cli.config, cli.server)?;
-            client::key::run_key(&api, command).await
-        }
-        Command::Creds { ttl, format } => {
-            let api = client::resolve_client(cli.config, cli.server)?;
-            client::key::run_creds(&api, ttl, format).await
-        }
-        Command::Mb { bucket } => {
-            let api = client::resolve_client(cli.config, cli.server)?;
-            client::s3_ops::run_mb(&api, &bucket).await
-        }
-        Command::Rb { bucket, force } => {
-            let api = client::resolve_client(cli.config, cli.server)?;
-            client::s3_ops::run_rb(&api, &bucket, force).await
-        }
-        Command::Ls { target } => {
-            let api = client::resolve_client(cli.config, cli.server)?;
-            client::s3_ops::run_ls(&api, target.as_deref()).await
-        }
-        Command::Cp { src, dst } => {
-            let api = client::resolve_client(cli.config, cli.server)?;
-            client::s3_ops::run_cp(&api, &src, &dst).await
-        }
-        Command::Rm { uri, recursive } => {
-            let api = client::resolve_client(cli.config, cli.server)?;
-            client::s3_ops::run_rm(&api, &uri, recursive).await
-        }
-        Command::Stat { uri } => {
-            let api = client::resolve_client(cli.config, cli.server)?;
-            client::s3_ops::run_stat(&api, &uri).await
-        }
-        Command::Presign { uri, method, ttl } => {
-            let api = client::resolve_client(cli.config, cli.server)?;
-            client::s3_ops::run_presign(&api, &uri, &method, ttl).await
-        }
-        Command::Bucket { command } => {
-            let api = client::resolve_client(cli.config, cli.server)?;
-            client::s3_ops::run_bucket(&api, command).await
+    match run(cli).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            let code = exit_code_for_error(&err);
+            eprintln!("error: {err:#}");
+            ExitCode::from(code as u8)
         }
     }
 }
@@ -248,21 +265,28 @@ fn init_tracing(is_serve: bool) {
     }
 }
 
-fn gen_completions(shell: Option<String>) -> Result<()> {
-    let shell: Shell = shell
-        .ok_or_else(|| anyhow!("specify a shell: bash, zsh, or fish"))?
-        .parse()
-        .map_err(|e: String| anyhow!("{e}"))?;
-    clap_complete::generate(shell, &mut Cli::command(), "silo", &mut std::io::stdout());
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory;
 
     #[test]
-    fn cli_definition_is_valid() {
-        Cli::command().debug_assert();
+    fn cli_definition_is_valid_and_within_slot_budget() {
+        let cmd = Cli::command();
+        cmd.clone().debug_assert();
+        let visible: Vec<&str> = cmd
+            .get_subcommands()
+            .filter(|s| !s.is_hide_set() && s.get_name() != "help")
+            .map(|s| s.get_name())
+            .collect();
+        assert!(
+            visible.len() <= 6,
+            "silo visible top-level slots = {} ({visible:?})",
+            visible.len()
+        );
+        assert_eq!(
+            visible,
+            vec!["serve", "admin", "auth", "bucket", "object", "system"]
+        );
     }
 }

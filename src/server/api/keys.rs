@@ -18,13 +18,13 @@ const MAX_EPHEMERAL_S3_KEYS_PER_SUBJECT: i64 = 256;
 use crate::server::{
     AppState,
     api::ApiError,
-    auth::Identity,
+    auth::{Identity, resolve_requested_scope},
     crypto::{Kek, s3_key_aad},
     db::{
         s3_keys::{self, NewS3Key},
         ssh_keys::StoredScope,
     },
-    token::{SiloAccess, SiloAccessExt, unix_now},
+    token::{ServworksClaims, SiloAccess, SiloAccessExt, unix_now},
 };
 
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -166,7 +166,11 @@ pub async fn mint_ephemeral_s3_credentials(
 struct CreateKeyRequest {
     name: String,
     #[serde(default)]
+    admin: Option<bool>,
+    #[serde(default)]
     access: Option<SiloAccess>,
+    #[serde(default)]
+    claims: Option<ServworksClaims>,
     #[serde(default)]
     ttl_seconds: Option<u64>,
 }
@@ -188,26 +192,13 @@ async fn create_key(
         .as_ref()
         .ok_or_else(|| ApiError::BadRequest("S3 KEK is not configured on server".into()))?;
 
-    let scope = match input.access {
-        Some(requested) => {
-            requested
-                .validate()
-                .map_err(|e| ApiError::BadRequest(format!("invalid access policy: {e}")))?;
-            if !identity.access.subsumes(identity.admin, &requested) {
-                return Err(ApiError::Forbidden(
-                    "requested S3 key permissions exceed caller permissions".into(),
-                ));
-            }
-            StoredScope {
-                admin: false,
-                access: requested,
-            }
-        }
-        None => StoredScope {
-            admin: identity.admin,
-            access: identity.access.clone(),
-        },
-    };
+    let scope = resolve_requested_scope(
+        identity.admin,
+        &identity.access,
+        input.admin,
+        input.access,
+        input.claims,
+    )?;
 
     let active_count = s3_keys::count_active_for_subject(&state.db, &identity.sub)
         .await

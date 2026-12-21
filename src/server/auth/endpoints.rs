@@ -31,12 +31,13 @@ use crate::server::{
         flows::{NewCliCode, SSH_LOGIN_NAMESPACE},
         parse_bearer_header,
         proxy::get_single_header,
+        resolve_requested_scope,
     },
     db::{
         ssh_keys::{self, StoredScope},
-        tokens::{self, JtiStatus},
+        tokens,
     },
-    token::{SiloAccess, SiloAccessExt, unix_now},
+    token::{ServworksClaims, SiloAccess, SiloAccessExt, unix_now},
 };
 
 const LOGIN_TOKEN_TTL: Duration = Duration::from_secs(30 * 86400);
@@ -61,9 +62,14 @@ pub fn routes() -> Router<AppState> {
 
 async fn whoami(identity: Identity) -> Result<Json<Value>, ApiError> {
     identity.require_signed_in()?;
+    let jti = identity.claims.as_ref().map(|c| c.jti.clone());
+    let exp = identity.claims.as_ref().map(|c| c.exp);
     Ok(Json(json!({
         "sub": identity.sub,
         "admin": identity.admin,
+        "jti": jti,
+        "exp": exp,
+        "groups": identity.groups,
         "auth_method": identity.auth_method.as_str(),
         "service": "silo",
     })))
@@ -159,12 +165,16 @@ async fn mint_login_token(
         }
         None => LOGIN_TOKEN_TTL,
     };
+    let stored_scope = StoredScope {
+        admin,
+        access: access.clone(),
+    };
     let (encoded, claims, alg) = verifier
         .issue_at(sub.clone(), now, ttl, admin, access, None)
         .map_err(ApiError::Internal)?;
     let exp = i64::try_from(claims.exp)
         .map_err(|e| ApiError::Internal(anyhow::anyhow!("expiry overflow: {e}")))?;
-    tokens::insert_with_parent(
+    tokens::insert_with_parent_and_scope(
         &state.db,
         &claims.jti,
         label,
@@ -172,6 +182,7 @@ async fn mint_login_token(
         alg.as_str(),
         exp,
         parent_jti,
+        Some(&stored_scope),
     )
     .await
     .map_err(ApiError::Internal)?;
@@ -193,10 +204,9 @@ async fn cli_exchange(
         .auth_flows
         .consume_cli_code(&input.code, &input.state)?;
     if let Some(ref pj) = entry.scope.parent_jti
-        && tokens::check_jti(&state.db, pj)
+        && tokens::is_revoked_chain(&state.db, pj)
             .await
             .map_err(ApiError::Internal)?
-            == JtiStatus::Revoked
     {
         return Err(ApiError::Unauthorized);
     }
@@ -248,7 +258,13 @@ struct AddSshKeyRequest {
     name: String,
     public_key: String,
     #[serde(default)]
+    admin: Option<bool>,
+    #[serde(default)]
     access: Option<SiloAccess>,
+    #[serde(default)]
+    claims: Option<ServworksClaims>,
+    #[serde(default)]
+    ttl_seconds: Option<u64>,
 }
 
 async fn add_ssh_key(
@@ -273,26 +289,13 @@ async fn add_ssh_key(
     let canonical = canonical_ssh_pubkey_no_comment(&validated.public_key)?;
     let fingerprint = validated.fingerprint;
 
-    let scope = match input.access {
-        Some(req_access) => {
-            req_access
-                .validate()
-                .map_err(|e| ApiError::BadRequest(format!("invalid access policy: {e}")))?;
-            if !identity.access.subsumes(identity.admin, &req_access) {
-                return Err(ApiError::Forbidden(
-                    "requested SSH key permissions exceed caller permissions".into(),
-                ));
-            }
-            StoredScope {
-                admin: false,
-                access: req_access,
-            }
-        }
-        None => StoredScope {
-            admin: identity.admin,
-            access: identity.access.clone(),
-        },
-    };
+    let scope = resolve_requested_scope(
+        identity.admin,
+        &identity.access,
+        input.admin,
+        input.access,
+        input.claims,
+    )?;
 
     let existing_count = ssh_keys::count_for_subject(&state.db, &identity.sub)
         .await
@@ -313,19 +316,46 @@ async fn add_ssh_key(
         ));
     }
 
-    let (parent_jti, expires_at) = if identity.auth_method == AuthMethod::Jwt {
-        let now = i64::try_from(unix_now()).unwrap_or(i64::MAX);
-        let exp = identity
-            .claims
-            .as_ref()
-            .map(|c| i64::try_from(c.exp).unwrap_or(i64::MAX));
-        if exp.is_some_and(|e| e <= now) {
-            return Err(ApiError::Unauthorized);
+    let now_u64 = unix_now();
+    let mut requested_exp: Option<u64> = match input.ttl_seconds {
+        Some(0) => {
+            return Err(ApiError::BadRequest(
+                "ttl_seconds must be greater than zero".into(),
+            ));
         }
-        (identity.jti(), exp)
-    } else {
-        (None, None)
+        Some(ttl) if ttl > MAX_KEY_TTL_SECS => {
+            return Err(ApiError::BadRequest(format!(
+                "ttl_seconds must not exceed {MAX_KEY_TTL_SECS}"
+            )));
+        }
+        Some(ttl) => Some(
+            now_u64
+                .checked_add(ttl)
+                .ok_or_else(|| ApiError::BadRequest("ttl_seconds overflow".into()))?,
+        ),
+        None => None,
     };
+
+    let parent_jti = if identity.auth_method == AuthMethod::Jwt {
+        if let Some(claims) = &identity.claims {
+            if claims.exp <= now_u64 {
+                return Err(ApiError::Unauthorized);
+            }
+            requested_exp = Some(match requested_exp {
+                Some(e) => e.min(claims.exp),
+                None => claims.exp,
+            });
+        }
+        identity.jti()
+    } else {
+        None
+    };
+
+    let expires_at = requested_exp
+        .map(|exp| {
+            i64::try_from(exp).map_err(|_| ApiError::BadRequest("ttl_seconds overflow".into()))
+        })
+        .transpose()?;
 
     let id = Uuid::now_v7().to_string();
     if let Err(err) = ssh_keys::insert(
@@ -487,10 +517,9 @@ async fn ssh_verify(
         return Err(ApiError::Unauthorized);
     }
     if let Some(ref pj) = stored.parent_jti
-        && tokens::check_jti(&state.db, pj)
+        && tokens::is_revoked_chain(&state.db, pj)
             .await
             .map_err(ApiError::Internal)?
-            == JtiStatus::Revoked
     {
         return Err(ApiError::Unauthorized);
     }
@@ -535,7 +564,11 @@ struct S3CredentialsRequest {
     #[serde(default)]
     ttl_seconds: Option<u64>,
     #[serde(default)]
+    admin: Option<bool>,
+    #[serde(default)]
     access: Option<SiloAccess>,
+    #[serde(default)]
+    claims: Option<ServworksClaims>,
 }
 
 async fn s3_credentials(
@@ -560,26 +593,13 @@ async fn s3_credentials(
         .unwrap_or(s3_cfg.sts_default_ttl.as_secs())
         .clamp(60, s3_cfg.sts_max_ttl.as_secs());
 
-    let scope = match req.access {
-        Some(requested) => {
-            requested
-                .validate()
-                .map_err(|e| ApiError::BadRequest(format!("invalid access policy: {e}")))?;
-            if !identity.access.subsumes(identity.admin, &requested) {
-                return Err(ApiError::Forbidden(
-                    "requested S3 credential permissions exceed caller permissions".into(),
-                ));
-            }
-            StoredScope {
-                admin: false,
-                access: requested,
-            }
-        }
-        None => StoredScope {
-            admin: identity.admin,
-            access: identity.access.clone(),
-        },
-    };
+    let scope = resolve_requested_scope(
+        identity.admin,
+        &identity.access,
+        req.admin,
+        req.access,
+        req.claims,
+    )?;
 
     let now = unix_now();
     let mut expires_at_u64 = now

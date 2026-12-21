@@ -1,6 +1,9 @@
+pub mod admin;
 pub mod buckets;
 pub mod health;
 pub mod keys;
+pub mod schema;
+pub mod tokens;
 
 use std::time::Duration;
 
@@ -72,8 +75,11 @@ impl IntoResponse for ApiError {
 pub fn control_router() -> Router<AppState> {
     Router::new()
         .merge(auth::endpoints::routes())
+        .merge(tokens::routes())
         .merge(keys::routes())
         .merge(buckets::routes())
+        .merge(admin::routes())
+        .merge(schema::routes())
         .merge(health::routes())
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,

@@ -4,13 +4,14 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::Utc;
 use clap::Subcommand;
 use hmac::{Hmac, KeyInit, Mac};
+use oath::cli::{GlobalArgs, Table, emit_output, print_kv};
 use reqwest::{Body, Method};
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio_util::io::ReaderStream;
 
-use crate::client::http::{ApiClient, print_json, read_bounded, validate_bucket_name};
+use crate::client::http::{ApiClient, read_bounded, validate_bucket_name};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -19,16 +20,58 @@ const MAX_PRESIGN_TTL_SECS: u64 = 604_800;
 
 #[derive(Debug, Subcommand)]
 pub enum BucketCommand {
-    /// Show bucket metadata
-    Info { bucket: String },
+    /// List visible buckets with metadata via control-plane API
+    #[command(alias = "list")]
+    Ls,
+    /// Show bucket metadata and usage
+    #[command(aliases = ["info", "get", "view"])]
+    Show { bucket: String },
+    /// Create a bucket
+    #[command(aliases = ["mb", "add", "new"])]
+    Create { bucket: String },
+    /// Remove a bucket
+    #[command(aliases = ["rb", "delete", "remove"])]
+    Rm {
+        bucket: String,
+        #[arg(long)]
+        force: bool,
+    },
     /// Toggle anonymous public read access for a bucket
-    SetPublic {
+    #[command(alias = "set-public")]
+    Public {
         bucket: String,
         #[arg(action = clap::ArgAction::Set)]
         public: bool,
     },
     /// Set or clear a bucket quota in bytes (pass `none` to clear)
     Quota { bucket: String, bytes: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ObjectCommand {
+    /// List buckets or objects under s3://<bucket>[/<prefix>]
+    #[command(alias = "list")]
+    Ls { target: Option<String> },
+    /// Inspect bucket or object metadata
+    #[command(aliases = ["info", "show"])]
+    Stat { uri: String },
+    /// Copy between local files and s3:// URIs
+    Cp { src: String, dst: String },
+    /// Remove an object or prefix (with --recursive)
+    #[command(aliases = ["delete", "remove"])]
+    Rm {
+        uri: String,
+        #[arg(long)]
+        recursive: bool,
+    },
+    /// Generate a SigV4 presigned URL for an object
+    Presign {
+        uri: String,
+        #[arg(long, default_value = "GET")]
+        method: String,
+        #[arg(long, default_value = "1h", value_parser = humantime::parse_duration)]
+        ttl: Duration,
+    },
 }
 
 pub fn parse_s3_uri(raw: &str) -> Result<(String, Option<String>)> {
@@ -49,16 +92,158 @@ pub fn parse_s3_uri(raw: &str) -> Result<(String, Option<String>)> {
     }
 }
 
-pub async fn run_mb(api: &ApiClient, bucket: &str) -> Result<()> {
+fn normalize_object_target(raw: &str) -> String {
+    if raw.starts_with("s3://") {
+        raw.to_owned()
+    } else {
+        format!("s3://{raw}")
+    }
+}
+
+pub async fn run_bucket(api: &ApiClient, global: &GlobalArgs, cmd: BucketCommand) -> Result<()> {
+    match cmd {
+        BucketCommand::Ls => {
+            let val = api.api_json(Method::GET, &["buckets"], &[], None).await?;
+            emit_output(global, &val, |fmt| {
+                let mut t = Table::new(&["NAME", "OWNER", "PUBLIC", "QUOTA", "CREATED"]);
+                if let Some(arr) = val.get("buckets").and_then(Value::as_array) {
+                    for row in arr {
+                        let quota = if row["quota_bytes"].is_null() {
+                            "none".to_owned()
+                        } else {
+                            row["quota_bytes"].to_string()
+                        };
+                        let created = row["created_at"].to_string();
+                        t.row([
+                            row["name"].as_str().unwrap_or("-"),
+                            row["owner_sub"].as_str().unwrap_or("-"),
+                            if row["public_read"].as_bool().unwrap_or(false) {
+                                "yes"
+                            } else {
+                                "no"
+                            },
+                            &quota,
+                            &created,
+                        ]);
+                    }
+                }
+                t.print(fmt);
+            })
+        }
+        BucketCommand::Show { bucket } => {
+            let val = api
+                .api_json(Method::GET, &["buckets", &bucket], &[], None)
+                .await?;
+            emit_output(global, &val, |fmt| {
+                let quota = if val["quota_bytes"].is_null() {
+                    "none".into()
+                } else {
+                    val["quota_bytes"].to_string()
+                };
+                print_kv(
+                    &[
+                        ("Name", val["name"].as_str().unwrap_or("-").to_owned()),
+                        ("Owner", val["owner_sub"].as_str().unwrap_or("-").to_owned()),
+                        (
+                            "Public Read",
+                            val["public_read"].as_bool().unwrap_or(false).to_string(),
+                        ),
+                        ("Quota Bytes", quota),
+                        ("Used Bytes", val["used_bytes"].to_string()),
+                        ("Created At", val["created_at"].to_string()),
+                    ],
+                    fmt,
+                );
+            })
+        }
+        BucketCommand::Create { bucket } => run_mb(api, global, &bucket).await,
+        BucketCommand::Rm { bucket, force } => run_rb(api, global, &bucket, force).await,
+        BucketCommand::Public { bucket, public } => {
+            let val = api
+                .api_json(
+                    Method::PATCH,
+                    &["buckets", &bucket],
+                    &[],
+                    Some(json!({ "public_read": public })),
+                )
+                .await?;
+            emit_output(global, &val, |fmt| {
+                print_kv(
+                    &[
+                        ("Name", val["name"].as_str().unwrap_or(&bucket).to_owned()),
+                        (
+                            "Public Read",
+                            val["public_read"].as_bool().unwrap_or(public).to_string(),
+                        ),
+                    ],
+                    fmt,
+                );
+            })
+        }
+        BucketCommand::Quota { bucket, bytes } => {
+            let quota: Option<i64> = if bytes.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(bytes.parse::<i64>().context("invalid byte count")?)
+            };
+            let val = api
+                .api_json(
+                    Method::PATCH,
+                    &["buckets", &bucket],
+                    &[],
+                    Some(json!({ "quota_bytes": quota })),
+                )
+                .await?;
+            emit_output(global, &val, |fmt| {
+                let q = if val["quota_bytes"].is_null() {
+                    "none".into()
+                } else {
+                    val["quota_bytes"].to_string()
+                };
+                print_kv(
+                    &[
+                        ("Name", val["name"].as_str().unwrap_or(&bucket).to_owned()),
+                        ("Quota Bytes", q),
+                    ],
+                    fmt,
+                );
+            })
+        }
+    }
+}
+
+pub async fn run_object(api: &ApiClient, global: &GlobalArgs, cmd: ObjectCommand) -> Result<()> {
+    match cmd {
+        ObjectCommand::Ls { target } => run_ls(api, global, target.as_deref()).await,
+        ObjectCommand::Stat { uri } => {
+            let norm = normalize_object_target(&uri);
+            run_stat(api, global, &norm).await
+        }
+        ObjectCommand::Cp { src, dst } => run_cp(api, global, &src, &dst).await,
+        ObjectCommand::Rm { uri, recursive } => {
+            let norm = normalize_object_target(&uri);
+            run_rm(api, global, &norm, recursive).await
+        }
+        ObjectCommand::Presign { uri, method, ttl } => {
+            let norm = normalize_object_target(&uri);
+            run_presign(api, global, &norm, &method, ttl).await
+        }
+    }
+}
+
+pub async fn run_mb(api: &ApiClient, global: &GlobalArgs, bucket: &str) -> Result<()> {
     let resp = api
         .s3_request(Method::PUT, Some(bucket), None, &[], None, None, None)
         .await?;
     ensure_s3_ok(resp).await?;
-    eprintln!("Created bucket s3://{bucket}");
-    Ok(())
+    let out = json!({ "bucket": bucket, "created": true });
+    emit_output(global, &out, |fmt| {
+        print_kv(&[("Created", format!("s3://{bucket}"))], fmt);
+    })
 }
 
-pub async fn run_rb(api: &ApiClient, bucket: &str, force: bool) -> Result<()> {
+pub async fn run_rb(api: &ApiClient, global: &GlobalArgs, bucket: &str, force: bool) -> Result<()> {
+    let mut deleted_objects = 0usize;
     if force {
         let keys = list_object_keys(api, bucket, None).await?;
         for key in keys {
@@ -74,17 +259,25 @@ pub async fn run_rb(api: &ApiClient, bucket: &str, force: bool) -> Result<()> {
                 )
                 .await?;
             ensure_s3_ok(resp).await?;
+            deleted_objects += 1;
         }
     }
     let resp = api
         .s3_request(Method::DELETE, Some(bucket), None, &[], None, None, None)
         .await?;
     ensure_s3_ok(resp).await?;
-    eprintln!("Deleted bucket s3://{bucket}");
-    Ok(())
+    let out = json!({
+        "bucket": bucket,
+        "deleted": true,
+        "force": force,
+        "deleted_objects": deleted_objects,
+    });
+    emit_output(global, &out, |fmt| {
+        print_kv(&[("Deleted", format!("s3://{bucket}"))], fmt);
+    })
 }
 
-pub async fn run_ls(api: &ApiClient, target: Option<&str>) -> Result<()> {
+pub async fn run_ls(api: &ApiClient, global: &GlobalArgs, target: Option<&str>) -> Result<()> {
     match target {
         None => {
             let resp = api
@@ -92,18 +285,36 @@ pub async fn run_ls(api: &ApiClient, target: Option<&str>) -> Result<()> {
                 .await?;
             let body = read_s3_ok(resp).await?;
             let text = String::from_utf8_lossy(&body);
-            for name in extract_xml_tags(&text, "Name") {
-                println!("s3://{name}");
-            }
-            Ok(())
+            let buckets: Vec<String> = extract_xml_tags(&text, "Name");
+            let out = json!({ "buckets": buckets });
+            emit_output(global, &out, |fmt| {
+                let mut t = Table::new(&["URI"]);
+                for name in &buckets {
+                    t.row([format!("s3://{name}")]);
+                }
+                t.print(fmt);
+            })
         }
-        Some(uri) => {
-            let (bucket, prefix) = parse_s3_uri(uri)?;
+        Some(raw) => {
+            let uri = normalize_object_target(raw);
+            let (bucket, prefix) = parse_s3_uri(&uri)?;
             let keys = list_object_keys(api, &bucket, prefix.as_deref()).await?;
-            for key in keys {
-                println!("s3://{bucket}/{key}");
-            }
-            Ok(())
+            let uris: Vec<String> = keys
+                .iter()
+                .map(|key| format!("s3://{bucket}/{key}"))
+                .collect();
+            let out = json!({
+                "bucket": bucket,
+                "prefix": prefix,
+                "objects": uris,
+            });
+            emit_output(global, &out, |fmt| {
+                let mut t = Table::new(&["URI"]);
+                for u in &uris {
+                    t.row([u.as_str()]);
+                }
+                t.print(fmt);
+            })
         }
     }
 }
@@ -158,7 +369,7 @@ async fn list_object_keys(
     bail!("ListObjectsV2 exceeded maximum page limit ({MAX_LIST_PAGES})")
 }
 
-pub async fn run_cp(api: &ApiClient, src: &str, dst: &str) -> Result<()> {
+pub async fn run_cp(api: &ApiClient, global: &GlobalArgs, src: &str, dst: &str) -> Result<()> {
     match (src.starts_with("s3://"), dst.starts_with("s3://")) {
         (false, true) => {
             let (bucket, key) = parse_s3_uri(dst)?;
@@ -185,8 +396,24 @@ pub async fn run_cp(api: &ApiClient, src: &str, dst: &str) -> Result<()> {
                 )
                 .await?;
             ensure_s3_ok(resp).await?;
-            eprintln!("Uploaded {src} -> s3://{bucket}/{key}");
-            Ok(())
+            let dst_uri = format!("s3://{bucket}/{key}");
+            let out = json!({
+                "action": "upload",
+                "src": src,
+                "dst": dst_uri,
+                "bytes": content_length,
+            });
+            emit_output(global, &out, |fmt| {
+                print_kv(
+                    &[
+                        ("Action", "upload".into()),
+                        ("Source", src.to_owned()),
+                        ("Destination", dst_uri.clone()),
+                        ("Bytes", content_length.to_string()),
+                    ],
+                    fmt,
+                );
+            })
         }
         (true, false) => {
             let (bucket, key) = parse_s3_uri(src)?;
@@ -212,6 +439,7 @@ pub async fn run_cp(api: &ApiClient, src: &str, dst: &str) -> Result<()> {
                     stdout.write_all(&chunk).await?;
                 }
                 stdout.flush().await?;
+                Ok(())
             } else {
                 let dst_path = Path::new(dst);
                 let parent = dst_path
@@ -222,7 +450,9 @@ pub async fn run_cp(api: &ApiClient, src: &str, dst: &str) -> Result<()> {
                     .with_context(|| format!("creating temp file in {}", parent.display()))?;
                 let (std_file, tmp_path) = tmp.into_parts();
                 let mut async_file = tokio::fs::File::from_std(std_file);
+                let mut written = 0u64;
                 while let Some(chunk) = resp.chunk().await? {
+                    written = written.saturating_add(chunk.len() as u64);
                     async_file
                         .write_all(&chunk)
                         .await
@@ -233,9 +463,25 @@ pub async fn run_cp(api: &ApiClient, src: &str, dst: &str) -> Result<()> {
                 tmp_path
                     .persist(dst_path)
                     .map_err(|e| anyhow!("persisting local file {dst:?}: {}", e.error))?;
-                eprintln!("Downloaded s3://{bucket}/{key} -> {dst}");
+                let src_uri = format!("s3://{bucket}/{key}");
+                let out = json!({
+                    "action": "download",
+                    "src": src_uri,
+                    "dst": dst,
+                    "bytes": written,
+                });
+                emit_output(global, &out, |fmt| {
+                    print_kv(
+                        &[
+                            ("Action", "download".into()),
+                            ("Source", src_uri.clone()),
+                            ("Destination", dst.to_owned()),
+                            ("Bytes", written.to_string()),
+                        ],
+                        fmt,
+                    );
+                })
             }
-            Ok(())
         }
         (true, true) => {
             let (src_b, src_k) = parse_s3_uri(src)?;
@@ -256,17 +502,38 @@ pub async fn run_cp(api: &ApiClient, src: &str, dst: &str) -> Result<()> {
                 )
                 .await?;
             ensure_s3_ok(resp).await?;
-            eprintln!("Copied s3://{src_b}/{src_k} -> s3://{dst_b}/{dst_k}");
-            Ok(())
+            let src_uri = format!("s3://{src_b}/{src_k}");
+            let dst_uri = format!("s3://{dst_b}/{dst_k}");
+            let out = json!({
+                "action": "copy",
+                "src": src_uri,
+                "dst": dst_uri,
+            });
+            emit_output(global, &out, |fmt| {
+                print_kv(
+                    &[
+                        ("Action", "copy".into()),
+                        ("Source", src_uri.clone()),
+                        ("Destination", dst_uri.clone()),
+                    ],
+                    fmt,
+                );
+            })
         }
         (false, false) => bail!("at least one of src or dst must be an s3:// URI"),
     }
 }
 
-pub async fn run_rm(api: &ApiClient, uri: &str, recursive: bool) -> Result<()> {
+pub async fn run_rm(
+    api: &ApiClient,
+    global: &GlobalArgs,
+    uri: &str,
+    recursive: bool,
+) -> Result<()> {
     let (bucket, key) = parse_s3_uri(uri)?;
     if recursive {
         let keys = list_object_keys(api, &bucket, key.as_deref()).await?;
+        let count = keys.len();
         for k in keys {
             let resp = api
                 .s3_request(
@@ -281,8 +548,16 @@ pub async fn run_rm(api: &ApiClient, uri: &str, recursive: bool) -> Result<()> {
                 .await?;
             ensure_s3_ok(resp).await?;
         }
-        eprintln!("Removed objects under {uri}");
-        return Ok(());
+        let out = json!({ "uri": uri, "recursive": true, "deleted": count });
+        return emit_output(global, &out, |fmt| {
+            print_kv(
+                &[
+                    ("Removed", uri.to_owned()),
+                    ("Objects Deleted", count.to_string()),
+                ],
+                fmt,
+            );
+        });
     }
     let key = key.ok_or_else(|| anyhow!("object key required (or pass --recursive)"))?;
     let resp = api
@@ -297,11 +572,14 @@ pub async fn run_rm(api: &ApiClient, uri: &str, recursive: bool) -> Result<()> {
         )
         .await?;
     ensure_s3_ok(resp).await?;
-    eprintln!("Deleted s3://{bucket}/{key}");
-    Ok(())
+    let full = format!("s3://{bucket}/{key}");
+    let out = json!({ "uri": full, "recursive": false, "deleted": 1 });
+    emit_output(global, &out, |fmt| {
+        print_kv(&[("Deleted", full.clone())], fmt);
+    })
 }
 
-pub async fn run_stat(api: &ApiClient, uri: &str) -> Result<()> {
+pub async fn run_stat(api: &ApiClient, global: &GlobalArgs, uri: &str) -> Result<()> {
     let (bucket, key) = parse_s3_uri(uri)?;
     let resp = api
         .s3_request(
@@ -316,17 +594,51 @@ pub async fn run_stat(api: &ApiClient, uri: &str) -> Result<()> {
         .await?;
     let status = resp.status();
     if !status.is_success() {
-        bail!("HEAD {uri} returned {status}");
+        return Err(oath::client::HttpApiError::from_response(
+            status,
+            format!("HEAD {uri} returned {status}"),
+        )
+        .into());
     }
     let headers = resp.headers();
+    let content_length = headers
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+    let content_type = headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+    let etag = headers
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+    let last_modified = headers
+        .get("last-modified")
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
     let info = json!({
         "uri": uri,
-        "content_length": headers.get("content-length").and_then(|v| v.to_str().ok()),
-        "content_type": headers.get("content-type").and_then(|v| v.to_str().ok()),
-        "etag": headers.get("etag").and_then(|v| v.to_str().ok()),
-        "last_modified": headers.get("last-modified").and_then(|v| v.to_str().ok()),
+        "content_length": content_length,
+        "content_type": content_type,
+        "etag": etag,
+        "last_modified": last_modified,
     });
-    print_json(&info)
+    emit_output(global, &info, |fmt| {
+        print_kv(
+            &[
+                ("URI", uri.to_owned()),
+                (
+                    "Content-Length",
+                    content_length.unwrap_or_else(|| "-".into()),
+                ),
+                ("Content-Type", content_type.unwrap_or_else(|| "-".into())),
+                ("ETag", etag.unwrap_or_else(|| "-".into())),
+                ("Last-Modified", last_modified.unwrap_or_else(|| "-".into())),
+            ],
+            fmt,
+        );
+    })
 }
 
 fn compute_effective_presign_ttl(
@@ -364,7 +676,13 @@ fn presign_access_policy(bucket: &str, key: &str, method_upper: &str) -> serde_j
     })
 }
 
-pub async fn run_presign(api: &ApiClient, uri: &str, method: &str, ttl: Duration) -> Result<()> {
+pub async fn run_presign(
+    api: &ApiClient,
+    global: &GlobalArgs,
+    uri: &str,
+    method: &str,
+    ttl: Duration,
+) -> Result<()> {
     let (bucket, key) = parse_s3_uri(uri)?;
     let key = key.ok_or_else(|| anyhow!("presign requires an object key"))?;
     let requested_secs = ttl.as_secs();
@@ -403,7 +721,7 @@ pub async fn run_presign(api: &ApiClient, uri: &str, method: &str, ttl: Duration
         creds.get("expires_at").and_then(|v| v.as_i64()),
         Utc::now().timestamp(),
     )?;
-    if effective_secs < requested_secs {
+    if effective_secs < requested_secs && !global.quiet {
         eprintln!(
             "warning: server credential TTL clamped presigned URL expiry from {requested_secs}s to {effective_secs}s"
         );
@@ -420,8 +738,15 @@ pub async fn run_presign(api: &ApiClient, uri: &str, method: &str, ttl: Duration
         region,
         effective_secs,
     )?;
-    println!("{url}");
-    Ok(())
+    let out = json!({
+        "uri": uri,
+        "method": method_upper,
+        "expires_in_secs": effective_secs,
+        "url": url,
+    });
+    emit_output(global, &out, |_| {
+        println!("{url}");
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -537,49 +862,15 @@ fn encode_copy_source(bucket: &str, key: &str) -> String {
     format!("/{}/{}", aws_pct_encode(bucket), encode_uri_path(key))
 }
 
-pub async fn run_bucket(api: &ApiClient, cmd: BucketCommand) -> Result<()> {
-    match cmd {
-        BucketCommand::Info { bucket } => {
-            let val = api
-                .api_json(Method::GET, &["buckets", &bucket], &[], None)
-                .await?;
-            print_json(&val)
-        }
-        BucketCommand::SetPublic { bucket, public } => {
-            let val = api
-                .api_json(
-                    Method::PATCH,
-                    &["buckets", &bucket],
-                    &[],
-                    Some(json!({ "public_read": public })),
-                )
-                .await?;
-            print_json(&val)
-        }
-        BucketCommand::Quota { bucket, bytes } => {
-            let quota: Option<i64> = if bytes.eq_ignore_ascii_case("none") {
-                None
-            } else {
-                Some(bytes.parse::<i64>().context("invalid byte count")?)
-            };
-            let val = api
-                .api_json(
-                    Method::PATCH,
-                    &["buckets", &bucket],
-                    &[],
-                    Some(json!({ "quota_bytes": quota })),
-                )
-                .await?;
-            print_json(&val)
-        }
-    }
-}
-
 async fn ensure_s3_ok(resp: reqwest::Response) -> Result<()> {
     let status = resp.status();
     if !status.is_success() {
         let body = read_bounded(resp, 16 * 1024).await?;
-        bail!("S3 returned {status}: {}", String::from_utf8_lossy(&body));
+        return Err(oath::client::HttpApiError::from_response(
+            status,
+            String::from_utf8_lossy(&body).into_owned(),
+        )
+        .into());
     }
     Ok(())
 }
@@ -588,7 +879,11 @@ async fn read_s3_ok(resp: reqwest::Response) -> Result<Vec<u8>> {
     let status = resp.status();
     if !status.is_success() {
         let body = read_bounded(resp, 16 * 1024).await?;
-        bail!("S3 returned {status}: {}", String::from_utf8_lossy(&body));
+        return Err(oath::client::HttpApiError::from_response(
+            status,
+            String::from_utf8_lossy(&body).into_owned(),
+        )
+        .into());
     }
     read_bounded(resp, 32 * 1024 * 1024).await
 }
