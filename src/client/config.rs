@@ -105,6 +105,15 @@ mod tests {
                 false,
             )?,
         );
+        assert!(
+            cfg.save(&cfg_path).is_err(),
+            "ClientConfig::save must refuse inline tokens without save_for"
+        );
+        assert!(
+            !toml::to_string(&cfg)?.contains("tok123"),
+            "config.toml must never serialize inline tokens"
+        );
+        cfg.servers.get_mut("prod").unwrap().token = None;
         cfg.save(&cfg_path)?;
 
         assert_eq!(
@@ -142,7 +151,7 @@ mod tests {
         };
         cfg.servers.insert(
             "prod".into(),
-            new_server_profile("https://s3.example.com".parse()?, Some("tok".into()), false)?,
+            new_server_profile("https://s3.example.com".parse()?, None, false)?,
         );
         cfg.save(&link)?;
 

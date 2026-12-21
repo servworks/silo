@@ -227,7 +227,11 @@ async fn rotate_token(
         .await
         .map_err(ApiError::Internal)?
         .ok_or_else(|| ApiError::NotFound("token not found".into()))?;
-    if existing.revoked {
+    if existing.revoked
+        || tokens::is_revoked_chain(&state.db, &jti)
+            .await
+            .map_err(ApiError::Internal)?
+    {
         return Err(ApiError::Conflict("token is already revoked".into()));
     }
 

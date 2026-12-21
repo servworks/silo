@@ -18,7 +18,7 @@ use tower_http::{limit::RequestBodyLimitLayer, timeout::TimeoutLayer};
 
 use crate::server::{AppState, auth};
 
-const CONTROL_PLANE_BODY_LIMIT: usize = 64 * 1024;
+pub(crate) const CONTROL_PLANE_BODY_LIMIT: usize = 64 * 1024;
 const CONTROL_PLANE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
@@ -28,6 +28,8 @@ pub enum ApiError {
     BadRequest(String),
     NotFound(String),
     Conflict(String),
+    RequestTimeout(String),
+    PayloadTooLarge(String),
     TooManyRequests,
     ServiceUnavailable(String),
     Internal(anyhow::Error),
@@ -51,6 +53,8 @@ impl IntoResponse for ApiError {
             Self::BadRequest(msg) => (StatusCode::BAD_REQUEST, "bad_request", msg),
             Self::NotFound(msg) => (StatusCode::NOT_FOUND, "not_found", msg),
             Self::Conflict(msg) => (StatusCode::CONFLICT, "conflict", msg),
+            Self::RequestTimeout(msg) => (StatusCode::REQUEST_TIMEOUT, "request_timeout", msg),
+            Self::PayloadTooLarge(msg) => (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large", msg),
             Self::TooManyRequests => (
                 StatusCode::TOO_MANY_REQUESTS,
                 "too_many_requests",

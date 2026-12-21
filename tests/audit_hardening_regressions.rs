@@ -22,7 +22,11 @@ use silo::server::{
     serve::build_unified_router,
     token::{PrefixPermissions, SiloAccess, generate_hs512_key_b64, unix_now},
 };
-use tokio::{net::TcpListener, task::JoinSet};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    task::JoinSet,
+};
 
 fn silo_bin() -> &'static str {
     env!("CARGO_BIN_EXE_silo")
@@ -643,4 +647,180 @@ async fn sqlite_legacy_migration_and_cli_health_plaintext_and_schema_quiet() {
     assert!(loud_schema.status.success());
     let schema_val: Value = serde_json::from_slice(&loud_schema.stdout).unwrap();
     assert_eq!(schema_val["openapi"], "3.1.0");
+}
+
+async fn send_stalled_heal_request(addr: SocketAddr, bearer: Option<&str>) -> String {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let mut req = String::from(
+        "POST /api/v1/admin/heal HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 1024\r\n",
+    );
+    if let Some(tok) = bearer {
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+
+    let mut buf = vec![0u8; 4096];
+    let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+        .await
+        .expect("server must reject before waiting for stalled request body")
+        .unwrap();
+    assert!(n > 0, "expected HTTP response bytes");
+    String::from_utf8_lossy(&buf[..n]).into_owned()
+}
+
+#[tokio::test]
+async fn admin_heal_rejects_unauthenticated_and_non_admin_before_reading_body() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let dir = tempfile::tempdir().unwrap();
+    let (addr, state, admin_jwt) = spawn_test_server(dir.path()).await;
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    let (non_admin_jwt, _, _) = state
+        .token_verifier
+        .as_ref()
+        .unwrap()
+        .issue(
+            "bob".into(),
+            Duration::from_secs(3600),
+            false,
+            SiloAccess::default(),
+            None,
+        )
+        .unwrap();
+
+    let unauth_resp = send_stalled_heal_request(addr, None).await;
+    assert!(
+        unauth_resp.starts_with("HTTP/1.1 401 "),
+        "expected 401 before body read, got: {unauth_resp}"
+    );
+
+    let forbidden_resp = send_stalled_heal_request(addr, Some(&non_admin_jwt)).await;
+    assert!(
+        forbidden_resp.starts_with("HTTP/1.1 403 "),
+        "expected 403 before body read, got: {forbidden_resp}"
+    );
+
+    let mut oversized_stream = TcpStream::connect(addr).await.unwrap();
+    let chunk = "a".repeat(70 * 1024);
+    let chunked_req = format!(
+        "POST /api/v1/admin/heal HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {admin_jwt}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+        chunk.len(),
+        chunk
+    );
+    oversized_stream
+        .write_all(chunked_req.as_bytes())
+        .await
+        .unwrap();
+    oversized_stream.flush().await.unwrap();
+    let mut buf = vec![0u8; 4096];
+    let n = tokio::time::timeout(Duration::from_secs(2), oversized_stream.read(&mut buf))
+        .await
+        .expect("oversized body response timed out")
+        .unwrap();
+    let oversized_resp = String::from_utf8_lossy(&buf[..n]);
+    assert!(
+        oversized_resp.starts_with("HTTP/1.1 413 "),
+        "expected 413 Payload Too Large, got: {oversized_resp}"
+    );
+
+    let bad_json = client
+        .post(format!("{base}/api/v1/admin/heal"))
+        .bearer_auth(&admin_jwt)
+        .header("content-type", "application/json")
+        .body("{not-json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_json.status(), StatusCode::BAD_REQUEST);
+
+    let empty_ok = client
+        .post(format!("{base}/api/v1/admin/heal"))
+        .bearer_auth(&admin_jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_ok.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn rotate_token_rejects_token_with_revoked_ancestor() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let dir = tempfile::tempdir().unwrap();
+    let (addr, state, admin_jwt) = spawn_test_server(dir.path()).await;
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    let exp = i64::try_from(unix_now() + 3600).unwrap();
+
+    tokens::insert_with_parent(&state.db, "anc-root", "root", "carol", "HS512", exp, None)
+        .await
+        .unwrap();
+    tokens::revoke(&state.db, "anc-root").await.unwrap();
+
+    tokens::insert_with_parent_and_scope(
+        &state.db,
+        "anc-child",
+        "child",
+        "carol",
+        "HS512",
+        exp,
+        Some("anc-root"),
+        Some(&StoredScope {
+            admin: false,
+            access: SiloAccess::default(),
+        }),
+    )
+    .await
+    .unwrap();
+
+    let row = tokens::get(&state.db, "anc-child").await.unwrap().unwrap();
+    assert!(!row.revoked);
+
+    let resp = client
+        .post(format!("{base}/api/v1/tokens/anc-child/rotate"))
+        .bearer_auth(&admin_jwt)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+    let carol_rows = tokens::list_for_subject(&state.db, Some("carol"))
+        .await
+        .unwrap();
+    assert_eq!(carol_rows.len(), 2);
+
+    tokens::insert_with_parent(
+        &state.db,
+        "rot-cyc-a",
+        "cyc-a",
+        "dave",
+        "HS512",
+        exp,
+        Some("rot-cyc-b"),
+    )
+    .await
+    .unwrap();
+    tokens::insert_with_parent(
+        &state.db,
+        "rot-cyc-b",
+        "cyc-b",
+        "dave",
+        "HS512",
+        exp,
+        Some("rot-cyc-a"),
+    )
+    .await
+    .unwrap();
+
+    let cyc_resp = client
+        .post(format!("{base}/api/v1/tokens/rot-cyc-a/rotate"))
+        .bearer_auth(&admin_jwt)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cyc_resp.status(), StatusCode::CONFLICT);
 }
